@@ -192,6 +192,54 @@ def _thinking_config_for_model(model: str) -> types.ThinkingConfig | None:
     return None
 
 
+def _recover_partial_tile_output(raw_text: str) -> TileDetectionOutput | None:
+    """Salvage complete bottle objects if a huge shelf response hits max_output_tokens mid-JSON."""
+    idx = raw_text.find('"bottles"')
+    if idx == -1:
+        return None
+    arr_start = raw_text.find("[", idx)
+    if arr_start == -1:
+        return None
+
+    bottles: list[RawBottleDetection] = []
+    in_string = False
+    escape = False
+    depth = 0
+    obj_start = -1
+
+    for pos in range(arr_start + 1, len(raw_text)):
+        ch = raw_text[pos]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            if depth == 0:
+                obj_start = pos
+            depth += 1
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and obj_start != -1:
+                    chunk = raw_text[obj_start : pos + 1]
+                    try:
+                        bottles.append(RawBottleDetection.model_validate_json(chunk))
+                    except Exception:
+                        pass
+                    obj_start = -1
+        elif ch == "]" and depth == 0:
+            break
+
+    return TileDetectionOutput(bottles=bottles) if bottles else None
+
+
 def _is_fallback_worthy_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     return any(
@@ -299,7 +347,19 @@ class GeminiVLMClient:
         text = response.text
         if not text:
             raise ValueError(f"Gemini ({model}) returned an empty response body.")
-        return schema.model_validate_json(text)
+        try:
+            return schema.model_validate_json(text)
+        except Exception:
+            if schema is TileDetectionOutput:
+                recovered = _recover_partial_tile_output(text)
+                if recovered is not None:
+                    logger.warning(
+                        "Gemini (%s) truncated JSON output; recovered %d complete bottles",
+                        model,
+                        len(recovered.bottles),
+                    )
+                    return recovered
+            raise
 
     async def _generate_structured(
         self,
@@ -405,7 +465,7 @@ class GeminiVLMClient:
             schema=TileDetectionOutput,
             media_resolution=types.MediaResolution.MEDIA_RESOLUTION_HIGH,
             temperature=0.1,
-            max_output_tokens=4096,
+            max_output_tokens=16384,
             op_label=f"tile {tile_index + 1}/{total_tiles}",
         )
         assert isinstance(parsed, TileDetectionOutput)
@@ -478,7 +538,7 @@ class GeminiVLMClient:
             schema=MatchVerificationOutput,
             media_resolution=None,
             temperature=0.05,
-            max_output_tokens=2048,
+            max_output_tokens=8192,
             op_label=f"match verify ({len(candidates)} pairs)",
         )
         assert isinstance(parsed, MatchVerificationOutput)

@@ -2,7 +2,40 @@ from __future__ import annotations
 
 import pytest
 
-from app.services.vlm_client import GeminiVLMClient, TileDetectionOutput
+from app.services.vlm_client import (
+    GeminiVLMClient,
+    TileDetectionOutput,
+    _recover_partial_tile_output,
+)
+
+
+def test_recover_partial_tile_output_salvages_complete_bottles() -> None:
+    truncated = """{
+  "bottles": [
+    {
+      "canonical_name": "Lagavulin 16 Year Old",
+      "brand": "Lagavulin",
+      "confidence": 0.92,
+      "curved_or_occluded": false,
+      "box_2d": [100, 100, 500, 250]
+    },
+    {
+      "canonical_name": "Blanton's Single Barrel",
+      "brand": "Blanton's",
+      "raw_visible_text": "...LANTON'S {curved}",
+      "confidence": 0.85,
+      "curved_or_occluded": true,
+      "box_2d": [100, 300, 500, 460]
+    },
+    {
+      "canonical_name": "Truncated Bottle",
+      "curved_or_occluded": true"""
+
+    recovered = _recover_partial_tile_output(truncated)
+    assert recovered is not None
+    assert len(recovered.bottles) == 2
+    assert recovered.bottles[0].canonical_name == "Lagavulin 16 Year Old"
+    assert recovered.bottles[1].canonical_name == "Blanton's Single Barrel"
 
 
 @pytest.mark.asyncio
