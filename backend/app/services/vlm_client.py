@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import Literal, Protocol
 
 from google import genai
@@ -50,10 +51,7 @@ class RawBottleDetection(BaseModel):
     )
     visual_cues: str | None = Field(
         default=None,
-        description=(
-            "Distinctive non-text cues aiding identification: bottle shape, wax seal, horse stopper, "
-            "foil color, crest/logo, label color, or shelf tag."
-        ),
+        description="Concise (<=10 words) visual cues if helpful: wax seal, stopper, foil color, crest, shelf tag.",
     )
     confidence: float = Field(
         ge=0.0,
@@ -138,23 +136,24 @@ class VLMClient(Protocol):
     ) -> list[MatchVerificationDecision]: ...
 
 
-TILE_DETECTION_PROMPT = """You are an expert spirits, whiskey, and wine sommelier performing high-precision bottle extraction on a photo tile from a crowded bar or liquor store shelf.
+TILE_DETECTION_PROMPT = """You are an expert spirits, whiskey, wine, and beverage sommelier performing fast, high-precision bottle extraction on a photo tile from a crowded bar or store shelf.
 
-Your goal: Detect EVERY distinct liquor, wine, or spirits bottle visible in this image tile.
+Your goal: Detect EVERY distinct liquor, wine, spirits, or beverage bottle/pack visible in this image tile.
 
 CRITICAL INSTRUCTIONS FOR CURVED CYLINDRICAL LABELS & CROWDED SHELVES:
 1. Scan systematically shelf-by-shelf, left-to-right.
-2. Cylindrical curvature frequently hides the left and right edges of words (e.g. "...GAVULIN 16...", "...LANTON'S...", "...ENFIDDICH...").
-   - Record the exact visible characters in `raw_visible_text` (use '...' for curved/occluded edges).
-   - Combine partial curved lettering with neck labels, wax dips, cap/stopper shapes, distillery crests, label typography/colors, bottle silhouette, and any shelf price tag directly below the bottle to infer `canonical_name`.
-3. Be STRICT about ages, vintages, proofs, and sub-expressions:
-   - Never guess a specific age statement (like 12 vs 15 vs 18) or vintage year unless visible on the label/neck/shelf tag or uniquely implied by the bottling.
-   - If the label is curved, shadowed, glare-washed, or partially blocked by another bottle, set `curved_or_occluded: true` and lower `confidence` honestly so our zoomed re-read stage inspects it.
-4. Provide tight `box_2d` coordinates `[ymin, xmin, ymax, xmax]` normalized to `0..1000` covering each visible bottle (including neck if visible).
-5. Ignore completely unreadable far-background silhouettes, reflections, glassware, or empty shelf gaps.
+2. DEDUPLICATE IDENTICAL ADJACENT FACINGS: If a shelf row has 5+ identical copies of the exact same bottle/pack side-by-side, emit ONLY 1-2 clearest front-facing representative detections for that SKU (do NOT repeat 10 identical entries). Cap at the 30 most distinct legible bottles in this tile.
+3. Cylindrical curvature frequently hides the left and right edges of words (e.g. "...GAVULIN 16...", "...LANTON'S...", "...ENFIDDICH...").
+   - Record exact visible characters in `raw_visible_text` (use '...' for curved/occluded edges).
+   - Combine partial curved lettering with neck labels, wax dips, cap/stopper shapes, crests, label typography/colors, bottle silhouette, and any shelf price tag directly below to infer `canonical_name`.
+4. Be STRICT about ages, vintages, proofs, and sub-expressions:
+   - Never invent an age statement (12 vs 15 vs 18) or vintage year unless visible or uniquely implied.
+   - If the label is curved, shadowed, glare-washed, or partially occluded, set `curved_or_occluded: true` and lower `confidence` honestly (<0.78) so our zoomed re-read stage inspects it.
+5. Provide tight `box_2d` coordinates `[ymin, xmin, ymax, xmax]` normalized to `0..1000`. Keep `visual_cues` brief (<=10 words).
+6. Ignore completely unreadable far-background silhouettes, reflections, glassware, or empty shelf gaps.
 """
 
-CROP_REFINEMENT_PROMPT_TEMPLATE = """You are inspecting a zoomed-in crop of a single liquor, wine, or spirits bottle from a crowded shelf to resolve curved cylindrical label text and glare.
+CROP_REFINEMENT_PROMPT_TEMPLATE = """You are inspecting a zoomed-in crop of a single bottle from a crowded shelf to resolve curved cylindrical label text and glare.
 
 You are given TWO images of the exact same bottle:
 - Image 1: Original full-resolution crop (preserves true label colors, foil, wax, and cap cues).
@@ -186,77 +185,203 @@ Return one decision per candidate pair using the exact `detected_bottle_id` and 
 """
 
 
+def _thinking_config_for_model(model: str) -> types.ThinkingConfig | None:
+    """Disable thinking budget on Gemini 2.5 models for lowest latency; omit on v1 models that reject thinking_level."""
+    if "2.5" in model.lower():
+        return types.ThinkingConfig(thinking_budget=0)
+    return None
+
+
+def _is_fallback_worthy_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "503",
+            "unavailable",
+            "high demand",
+            "429",
+            "resource_exhausted",
+            "quota",
+            "404",
+            "not_found",
+            "not found",
+            "timeout",
+            "timed out",
+            "deadline",
+            "500",
+            "internal",
+            "overloaded",
+        )
+    )
+
+
 class GeminiVLMClient:
-    """Google Gemini API VLM client backed by the official google-genai SDK."""
+    """Google Gemini API VLM client with bounded timeouts, minimal thinking, and automatic 503 model fallback."""
 
     def __init__(
         self,
         api_key: str,
         model: str = "gemini-3.5-flash-lite",
         refine_model: str | None = None,
-        concurrency: int = 4,
+        fallback_models: list[str] | None = None,
+        concurrency: int = 2,
+        timeout_seconds: int = 45,
     ) -> None:
         self._api_key = api_key
         self._model = model
         self._refine_model = refine_model or model
-        self._client = genai.Client(api_key=api_key)
+        self._fallback_models = fallback_models or []
+        self._timeout_seconds = max(15, timeout_seconds)
+        self._active_model = model
+        self._degraded_models: set[str] = set()
+
+        # Fail fast on 503/timeout inside SDK so our model fallback chain switches immediately
+        http_options = types.HttpOptions(
+            timeout=self._timeout_seconds * 1000,
+            retry_options=types.HttpRetryOptions(
+                attempts=1,
+            ),
+        )
+        self._client = genai.Client(api_key=api_key, http_options=http_options)
         self._semaphore = asyncio.Semaphore(max(1, concurrency))
 
     @property
     def model_name(self) -> str:
-        return self._model
+        return self._active_model
 
-    async def _generate_structured(
+    def _candidate_models(self, preferred: str) -> list[str]:
+        ordered: list[str] = []
+        for m in [preferred, self._model, *self._fallback_models]:
+            clean = m.strip()
+            if clean and clean not in ordered:
+                ordered.append(clean)
+        # Try healthy models first if a model already hit 503/404 during this scan
+        healthy = [m for m in ordered if m not in self._degraded_models]
+        degraded = [m for m in ordered if m in self._degraded_models]
+        return healthy + degraded
+
+    async def _call_single_model(
         self,
         *,
         model: str,
         contents: list[object],
         schema: type[BaseModel],
-        media_resolution: types.MediaResolution | None = None,
-        temperature: float = 0.1,
+        media_resolution: types.MediaResolution | None,
+        temperature: float,
+        max_output_tokens: int,
+        use_thinking_config: bool = True,
     ) -> BaseModel:
         config_kwargs: dict[str, object] = {
             "response_mime_type": "application/json",
             "response_schema": schema,
             "temperature": temperature,
+            "max_output_tokens": max_output_tokens,
         }
         if media_resolution is not None:
             config_kwargs["media_resolution"] = media_resolution
+        if use_thinking_config:
+            tc = _thinking_config_for_model(model)
+            if tc is not None:
+                config_kwargs["thinking_config"] = tc
 
         config = types.GenerateContentConfig(**config_kwargs)
 
+        response = await asyncio.wait_for(
+            asyncio.to_thread(
+                self._client.models.generate_content,
+                model=model,
+                contents=contents,
+                config=config,
+            ),
+            timeout=self._timeout_seconds + 5.0,
+        )
+        text = response.text
+        if not text:
+            raise ValueError(f"Gemini ({model}) returned an empty response body.")
+        return schema.model_validate_json(text)
+
+    async def _generate_structured(
+        self,
+        *,
+        preferred_model: str,
+        contents: list[object],
+        schema: type[BaseModel],
+        media_resolution: types.MediaResolution | None = None,
+        temperature: float = 0.1,
+        max_output_tokens: int = 4096,
+        op_label: str = "call",
+    ) -> BaseModel:
+        models_to_try = self._candidate_models(preferred_model)
         last_exc: Exception | None = None
+
         async with self._semaphore:
-            for attempt in range(3):
+            for idx, model in enumerate(models_to_try):
+                t0 = time.perf_counter()
                 try:
-                    response = await asyncio.to_thread(
-                        self._client.models.generate_content,
+                    result = await self._call_single_model(
                         model=model,
                         contents=contents,
-                        config=config,
+                        schema=schema,
+                        media_resolution=media_resolution,
+                        temperature=temperature,
+                        max_output_tokens=max_output_tokens,
+                        use_thinking_config=True,
                     )
-                    text = response.text
-                    if not text:
-                        raise ValueError("Gemini returned an empty response body.")
-                    return schema.model_validate_json(text)
+                    self._active_model = model
+                    logger.info(
+                        "Gemini %s succeeded via %s in %.2fs",
+                        op_label,
+                        model,
+                        time.perf_counter() - t0,
+                    )
+                    return result
                 except Exception as exc:
-                    last_exc = exc
                     msg = str(exc).lower()
-                    is_retryable = any(
-                        token in msg
-                        for token in ("429", "resource_exhausted", "503", "unavailable", "timeout", "deadline")
-                    )
-                    if attempt < 2 and is_retryable:
-                        backoff = 1.2 * (2**attempt)
-                        logger.warning(
-                            "Transient Gemini error (attempt %d/3, retrying in %.1fs): %s",
-                            attempt + 1,
-                            backoff,
-                            exc,
+                    # If a model doesn't support thinking_config / media_resolution, retry once cleanly without thinking_config
+                    if "thinking" in msg and ("400" in msg or "invalid" in msg or "not supported" in msg):
+                        try:
+                            result = await self._call_single_model(
+                                model=model,
+                                contents=contents,
+                                schema=schema,
+                                media_resolution=media_resolution,
+                                temperature=temperature,
+                                max_output_tokens=max_output_tokens,
+                                use_thinking_config=False,
+                            )
+                            self._active_model = model
+                            logger.info(
+                                "Gemini %s succeeded via %s (no thinking_config) in %.2fs",
+                                op_label,
+                                model,
+                                time.perf_counter() - t0,
+                            )
+                            return result
+                        except Exception as inner_exc:
+                            exc = inner_exc
+
+                    last_exc = exc
+                    elapsed = time.perf_counter() - t0
+                    if isinstance(exc, asyncio.TimeoutError):
+                        last_exc = TimeoutError(
+                            f"Gemini ({model}) timed out after {elapsed:.0f}s during {op_label}."
                         )
-                        await asyncio.sleep(backoff)
+
+                    can_fallback = isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or _is_fallback_worthy_error(exc)
+                    if can_fallback and idx < len(models_to_try) - 1:
+                        self._degraded_models.add(model)
+                        next_model = models_to_try[idx + 1]
+                        logger.warning(
+                            "Gemini %s failed on %s after %.1fs (%s); failing over to %s",
+                            op_label,
+                            model,
+                            elapsed,
+                            str(last_exc)[:180],
+                            next_model,
+                        )
                         continue
-                    raise
+                    raise last_exc
 
         assert last_exc is not None
         raise last_exc
@@ -275,11 +400,13 @@ class GeminiVLMClient:
         )
         image_part = types.Part.from_bytes(data=tile_jpeg, mime_type="image/jpeg")
         parsed = await self._generate_structured(
-            model=self._model,
+            preferred_model=self._model,
             contents=[image_part, TILE_DETECTION_PROMPT + tile_note],
             schema=TileDetectionOutput,
             media_resolution=types.MediaResolution.MEDIA_RESOLUTION_HIGH,
             temperature=0.1,
+            max_output_tokens=4096,
+            op_label=f"tile {tile_index + 1}/{total_tiles}",
         )
         assert isinstance(parsed, TileDetectionOutput)
         return parsed.bottles
@@ -298,11 +425,13 @@ class GeminiVLMClient:
             initial_visible_text=initial_visible_text or "(none captured)",
         )
         parsed = await self._generate_structured(
-            model=self._refine_model,
+            preferred_model=self._refine_model,
             contents=[orig_part, enh_part, prompt],
             schema=CropRefinementOutput,
             media_resolution=types.MediaResolution.MEDIA_RESOLUTION_HIGH,
             temperature=0.1,
+            max_output_tokens=1024,
+            op_label=f"crop refine ({initial_name[:28]})",
         )
         assert isinstance(parsed, CropRefinementOutput)
         return parsed
@@ -344,11 +473,13 @@ class GeminiVLMClient:
             candidates_json=json.dumps(payload, indent=2)
         )
         parsed = await self._generate_structured(
-            model=self._model,
+            preferred_model=self._model,
             contents=[prompt],
             schema=MatchVerificationOutput,
             media_resolution=None,
             temperature=0.05,
+            max_output_tokens=2048,
+            op_label=f"match verify ({len(candidates)} pairs)",
         )
         assert isinstance(parsed, MatchVerificationOutput)
         return parsed.decisions

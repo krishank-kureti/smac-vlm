@@ -18,11 +18,13 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_refine_model: str = ""
+    gemini_fallback_models: str = "gemini-3.5-flash-lite,gemini-2.5-flash,gemini-3.8-flash"
+    vlm_timeout_seconds: int = 25
 
     max_tiles: int = 6
     max_refinement_crops: int = 8
     tile_overlap: float = 0.18
-    vlm_concurrency: int = 4
+    vlm_concurrency: int = 2
     scan_worker_concurrency: int = 2
 
     upload_dir: str = "data/uploads"
@@ -37,6 +39,10 @@ class Settings(BaseSettings):
     @property
     def effective_refine_model(self) -> str:
         return self.gemini_refine_model.strip() or self.gemini_model
+
+    @property
+    def fallback_model_list(self) -> list[str]:
+        return [m.strip() for m in self.gemini_fallback_models.split(",") if m.strip()]
 
     @property
     def resolved_upload_dir(self) -> Path:

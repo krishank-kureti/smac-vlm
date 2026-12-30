@@ -124,7 +124,9 @@ class ScanWorker:
             api_key=self.settings.gemini_api_key.strip(),
             model=self.settings.gemini_model,
             refine_model=self.settings.effective_refine_model,
+            fallback_models=self.settings.fallback_model_list,
             concurrency=self.settings.vlm_concurrency,
+            timeout_seconds=self.settings.vlm_timeout_seconds,
         )
 
     async def start(self) -> None:
