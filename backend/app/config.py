@@ -18,8 +18,8 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_refine_model: str = ""
-    gemini_fallback_models: str = "gemini-3.5-flash-lite,gemini-2.5-flash,gemini-3.8-flash"
-    vlm_timeout_seconds: int = 25
+    gemini_fallback_models: str = "gemini-3.5-flash-lite,gemini-3.8-flash,gemini-helium"
+    vlm_timeout_seconds: int = 30
 
     max_tiles: int = 6
     max_refinement_crops: int = 8

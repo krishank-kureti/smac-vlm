@@ -39,13 +39,18 @@ def test_recover_partial_tile_output_salvages_complete_bottles() -> None:
 
 
 @pytest.mark.asyncio
-async def test_gemini_client_falls_back_on_503_and_remembers_healthy_model(
+async def test_gemini_client_retries_503_skips_404_and_remembers_healthy_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("app.services.vlm_client.asyncio.sleep", no_sleep)
+
     client = GeminiVLMClient(
         api_key="test-key",
         model="gemini-3.5-flash-lite",
-        fallback_models=["gemini-2.5-flash", "gemini-3.8-flash"],
+        fallback_models=["retired-model-404", "gemini-3.8-flash"],
         timeout_seconds=15,
     )
 
@@ -55,18 +60,26 @@ async def test_gemini_client_falls_back_on_503_and_remembers_healthy_model(
         attempted.append(model)
         if model == "gemini-3.5-flash-lite":
             raise RuntimeError("503 UNAVAILABLE: This model is currently experiencing high demand.")
+        if model == "retired-model-404":
+            raise RuntimeError("404 NOT_FOUND: This model is no longer available.")
         return TileDetectionOutput(bottles=[])
 
     monkeypatch.setattr(client, "_call_single_model", fake_call_single_model)
 
-    # First call hits 503 on primary, automatically fails over to gemini-2.5-flash
+    # First call retries primary 3x on 503, skips 404 immediately (1x), succeeds on gemini-3.8-flash
     res1 = await client.detect_bottles_in_tile(b"fake-jpeg", 0, 1)
     assert res1 == []
-    assert attempted == ["gemini-3.5-flash-lite", "gemini-2.5-flash"]
-    assert client.model_name == "gemini-2.5-flash"
+    assert attempted == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "retired-model-404",
+        "gemini-3.8-flash",
+    ]
+    assert client.model_name == "gemini-3.8-flash"
 
-    # Second call goes straight to healthy gemini-2.5-flash without wasting time on degraded primary
+    # Second call goes straight to healthy gemini-3.8-flash and never touches 404 model again
     attempted.clear()
     res2 = await client.detect_bottles_in_tile(b"fake-jpeg", 0, 1)
     assert res2 == []
-    assert attempted == ["gemini-2.5-flash"]
+    assert attempted == ["gemini-3.8-flash"]

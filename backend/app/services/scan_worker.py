@@ -326,8 +326,23 @@ class ScanWorker:
             )
             return projected
 
-        tile_results = await asyncio.gather(*(_detect_tile(t) for t in tiles))
-        all_projected = [det for group in tile_results for det in group]
+        tile_results = await asyncio.gather(
+            *(_detect_tile(t) for t in tiles),
+            return_exceptions=True,
+        )
+        succeeded_groups: list[list[ProjectedDetection]] = []
+        tile_errors: list[BaseException] = []
+        for idx, res in enumerate(tile_results):
+            if isinstance(res, BaseException):
+                logger.warning("Tile %d/%d failed for scan %s: %s", idx + 1, len(tiles), scan_id, res)
+                tile_errors.append(res)
+            else:
+                succeeded_groups.append(res)
+
+        if not succeeded_groups and tile_errors:
+            raise tile_errors[0]
+
+        all_projected = [det for group in succeeded_groups for det in group]
         merged = deduplicate_detections(all_projected)
 
         # Assign stable bottle IDs and save high-resolution crops for UI inspection & Stage 2

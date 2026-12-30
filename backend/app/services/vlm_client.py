@@ -240,7 +240,14 @@ def _recover_partial_tile_output(raw_text: str) -> TileDetectionOutput | None:
     return TileDetectionOutput(bottles=bottles) if bottles else None
 
 
-def _is_fallback_worthy_error(exc: Exception) -> bool:
+def _is_not_found_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("404", "not_found", "not found", "no longer available"))
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return True
     msg = str(exc).lower()
     return any(
         token in msg
@@ -251,9 +258,6 @@ def _is_fallback_worthy_error(exc: Exception) -> bool:
             "429",
             "resource_exhausted",
             "quota",
-            "404",
-            "not_found",
-            "not found",
             "timeout",
             "timed out",
             "deadline",
@@ -262,6 +266,10 @@ def _is_fallback_worthy_error(exc: Exception) -> bool:
             "overloaded",
         )
     )
+
+
+def _is_fallback_worthy_error(exc: Exception) -> bool:
+    return _is_not_found_error(exc) or _is_transient_error(exc)
 
 
 class GeminiVLMClient:
@@ -283,6 +291,7 @@ class GeminiVLMClient:
         self._timeout_seconds = max(15, timeout_seconds)
         self._active_model = model
         self._degraded_models: set[str] = set()
+        self._unavailable_models: set[str] = set()
 
         # Fail fast on 503/timeout inside SDK so our model fallback chain switches immediately
         http_options = types.HttpOptions(
@@ -302,9 +311,9 @@ class GeminiVLMClient:
         ordered: list[str] = []
         for m in [preferred, self._model, *self._fallback_models]:
             clean = m.strip()
-            if clean and clean not in ordered:
+            if clean and clean not in ordered and clean not in self._unavailable_models:
                 ordered.append(clean)
-        # Try healthy models first if a model already hit 503/404 during this scan
+        # Try healthy models first if a model repeatedly hit 503 during this scan
         healthy = [m for m in ordered if m not in self._degraded_models]
         degraded = [m for m in ordered if m in self._degraded_models]
         return healthy + degraded
@@ -374,77 +383,109 @@ class GeminiVLMClient:
     ) -> BaseModel:
         models_to_try = self._candidate_models(preferred_model)
         last_exc: Exception | None = None
+        primary_transient_exc: Exception | None = None
 
         async with self._semaphore:
             for idx, model in enumerate(models_to_try):
-                t0 = time.perf_counter()
-                try:
-                    result = await self._call_single_model(
-                        model=model,
-                        contents=contents,
-                        schema=schema,
-                        media_resolution=media_resolution,
-                        temperature=temperature,
-                        max_output_tokens=max_output_tokens,
-                        use_thinking_config=True,
-                    )
-                    self._active_model = model
-                    logger.info(
-                        "Gemini %s succeeded via %s in %.2fs",
-                        op_label,
-                        model,
-                        time.perf_counter() - t0,
-                    )
-                    return result
-                except Exception as exc:
-                    msg = str(exc).lower()
-                    # If a model doesn't support thinking_config / media_resolution, retry once cleanly without thinking_config
-                    if "thinking" in msg and ("400" in msg or "invalid" in msg or "not supported" in msg):
-                        try:
-                            result = await self._call_single_model(
-                                model=model,
-                                contents=contents,
-                                schema=schema,
-                                media_resolution=media_resolution,
-                                temperature=temperature,
-                                max_output_tokens=max_output_tokens,
-                                use_thinking_config=False,
-                            )
-                            self._active_model = model
-                            logger.info(
-                                "Gemini %s succeeded via %s (no thinking_config) in %.2fs",
-                                op_label,
-                                model,
-                                time.perf_counter() - t0,
-                            )
-                            return result
-                        except Exception as inner_exc:
-                            exc = inner_exc
-
-                    last_exc = exc
-                    elapsed = time.perf_counter() - t0
-                    if isinstance(exc, asyncio.TimeoutError):
-                        last_exc = TimeoutError(
-                            f"Gemini ({model}) timed out after {elapsed:.0f}s during {op_label}."
+                # Give the primary model 2 quick retries on brief 503 spikes before failing over
+                max_attempts = 3 if idx == 0 else 2
+                for attempt in range(max_attempts):
+                    t0 = time.perf_counter()
+                    try:
+                        result = await self._call_single_model(
+                            model=model,
+                            contents=contents,
+                            schema=schema,
+                            media_resolution=media_resolution,
+                            temperature=temperature,
+                            max_output_tokens=max_output_tokens,
+                            use_thinking_config=True,
                         )
-
-                    can_fallback = isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or _is_fallback_worthy_error(exc)
-                    if can_fallback and idx < len(models_to_try) - 1:
-                        self._degraded_models.add(model)
-                        next_model = models_to_try[idx + 1]
-                        logger.warning(
-                            "Gemini %s failed on %s after %.1fs (%s); failing over to %s",
+                        self._active_model = model
+                        self._degraded_models.discard(model)
+                        logger.info(
+                            "Gemini %s succeeded via %s in %.2fs",
                             op_label,
                             model,
-                            elapsed,
-                            str(last_exc)[:180],
-                            next_model,
+                            time.perf_counter() - t0,
                         )
-                        continue
-                    raise last_exc
+                        return result
+                    except Exception as exc:
+                        msg = str(exc).lower()
+                        if "thinking" in msg and (
+                            "400" in msg or "invalid" in msg or "not supported" in msg
+                        ):
+                            try:
+                                result = await self._call_single_model(
+                                    model=model,
+                                    contents=contents,
+                                    schema=schema,
+                                    media_resolution=media_resolution,
+                                    temperature=temperature,
+                                    max_output_tokens=max_output_tokens,
+                                    use_thinking_config=False,
+                                )
+                                self._active_model = model
+                                self._degraded_models.discard(model)
+                                logger.info(
+                                    "Gemini %s succeeded via %s (no thinking_config) in %.2fs",
+                                    op_label,
+                                    model,
+                                    time.perf_counter() - t0,
+                                )
+                                return result
+                            except Exception as inner_exc:
+                                exc = inner_exc
 
-        assert last_exc is not None
-        raise last_exc
+                        elapsed = time.perf_counter() - t0
+                        if isinstance(exc, asyncio.TimeoutError):
+                            exc = TimeoutError(
+                                f"Gemini ({model}) timed out after {elapsed:.0f}s during {op_label}."
+                            )
+                        last_exc = exc
+
+                        # Retired / nonexistent model -> skip immediately, never retry
+                        if _is_not_found_error(exc):
+                            self._unavailable_models.add(model)
+                            logger.warning(
+                                "Gemini model %s unavailable (404); skipping permanently",
+                                model,
+                            )
+                            break
+
+                        if _is_transient_error(exc):
+                            if idx == 0 and primary_transient_exc is None:
+                                primary_transient_exc = exc
+                            if attempt < max_attempts - 1:
+                                delay = 1.4 * (attempt + 1)
+                                logger.warning(
+                                    "Transient Gemini %s error on %s (attempt %d/%d, retrying in %.1fs): %s",
+                                    op_label,
+                                    model,
+                                    attempt + 1,
+                                    max_attempts,
+                                    delay,
+                                    str(exc)[:160],
+                                )
+                                await asyncio.sleep(delay)
+                                continue
+                            # Exhausted retries on this model -> mark degraded and try next fallback
+                            self._degraded_models.add(model)
+                            if idx < len(models_to_try) - 1:
+                                logger.warning(
+                                    "Gemini %s exhausted retries on %s; failing over to %s",
+                                    op_label,
+                                    model,
+                                    models_to_try[idx + 1],
+                                )
+                            break
+
+                        raise exc
+
+        # Prefer surfacing the primary model's transient error over a secondary fallback 404
+        err = primary_transient_exc or last_exc
+        assert err is not None
+        raise err
 
     async def detect_bottles_in_tile(
         self,
