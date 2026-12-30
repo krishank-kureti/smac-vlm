@@ -1,0 +1,32 @@
+[project]
+name = "smac-vlm-backend"
+version = "0.1.0"
+description = "SMAC Bottle Vision FastAPI + SQLite + Gemini VLM backend"
+requires-python = ">=3.11"
+dependencies = [
+    "aiosqlite>=0.20.0",
+    "fastapi>=0.115.0",
+    "google-genai>=1.10.0",
+    "numpy>=2.1.0",
+    "pillow>=11.0.0",
+    "pillow-heif>=0.21.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.7.0",
+    "python-multipart>=0.0.20",
+    "rapidfuzz>=3.10.0",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "uvicorn[standard]>=0.34.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.0",
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
+testpaths = ["tests"]

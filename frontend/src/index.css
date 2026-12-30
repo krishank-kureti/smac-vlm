@@ -1,0 +1,112 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #fafaf8;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f3f3ef;
+  --bg-hover: #efefea;
+  --border-hairline: #e4e4de;
+  --border-strong: #171716;
+  --ink-primary: #111110;
+  --ink-secondary: #565651;
+  --ink-muted: #8a8a83;
+  --accent-ink: #111110;
+  --accent-ink-fg: #fafaf8;
+
+  --match-exact: #15803d;
+  --match-exact-bg: #f0fdf4;
+  --match-exact-border: #bbf7d0;
+
+  --match-likely: #b45309;
+  --match-likely-bg: #fffbeb;
+  --match-likely-border: #fde68a;
+
+  --match-near: #c2410c;
+  --match-near-bg: #fff7ed;
+  --match-near-border: #fed7aa;
+
+  --danger: #b91c1c;
+  --danger-bg: #fef2f2;
+  --danger-border: #fecaca;
+}
+
+.dark {
+  --bg-canvas: #0b0b0c;
+  --bg-surface: #121214;
+  --bg-subtle: #18181b;
+  --bg-hover: #202024;
+  --border-hairline: #27272b;
+  --border-strong: #f4f4f0;
+  --ink-primary: #f4f4f0;
+  --ink-secondary: #a1a1aa;
+  --ink-muted: #71717a;
+  --accent-ink: #f4f4f0;
+  --accent-ink-fg: #0b0b0c;
+
+  --match-exact: #4ade80;
+  --match-exact-bg: rgba(21, 128, 61, 0.14);
+  --match-exact-border: rgba(74, 222, 128, 0.35);
+
+  --match-likely: #fbbf24;
+  --match-likely-bg: rgba(180, 83, 9, 0.16);
+  --match-likely-border: rgba(251, 191, 36, 0.35);
+
+  --match-near: #fb923c;
+  --match-near-bg: rgba(194, 65, 12, 0.16);
+  --match-near-border: rgba(251, 146, 60, 0.35);
+
+  --danger: #f87171;
+  --danger-bg: rgba(185, 28, 28, 0.16);
+  --danger-border: rgba(248, 113, 113, 0.35);
+}
+
+@layer base {
+  html {
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+  }
+
+  .font-mono-tabular {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Crisp thin architectural scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-hairline);
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-muted);
+}
+
+/* Architectural hairline progress shimmer */
+@keyframes hairline-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.animate-hairline-slide {
+  animation: hairline-slide 1.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
