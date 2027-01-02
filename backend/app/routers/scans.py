@@ -18,6 +18,7 @@ from app.schemas import (
     ScanMatchOut,
     ScanRematchRequest,
     ScanSummaryOut,
+    WishlistItemOut,
 )
 from app.services.image_ops import normalize_uploaded_image
 from app.services.scan_worker import ScanWorker
@@ -51,12 +52,27 @@ def _bottle_to_out(b: DetectedBottle) -> DetectedBottleOut:
         brand=b.brand,
         expression=b.expression,
         age_or_vintage=b.age_or_vintage,
+        abv=b.abv,
+        crop_index=b.crop_index,
+        tile_index=b.tile_index,
         category=b.category,
         raw_visible_text=b.raw_visible_text,
         visual_cues=b.visual_cues,
         confidence=b.confidence,
+        low_confidence=bool(b.low_confidence),
+        p_null=b.p_null,
         curved_or_occluded=b.curved_or_occluded,
         refined_via_crop=b.refined_via_crop,
+        enrichment_status=b.enrichment_status or "none",
+        distillery=b.distillery,
+        region=b.region,
+        country=b.country,
+        cask_type=b.cask_type,
+        tasting_notes=b.tasting_notes,
+        avg_price_usd=b.avg_price_usd,
+        price_range=b.price_range,
+        enrichment_source=b.enrichment_source,
+        enrichment_url=b.enrichment_url,
         box_2d=[b.box_ymin, b.box_xmin, b.box_ymax, b.box_xmax],
         crop_url=_upload_url(b.crop_path),
     )
@@ -77,11 +93,21 @@ def _scan_to_summary(scan: Scan, wishlist_name: str | None = None) -> ScanSummar
         progress_message=scan.progress_message,
         tile_count=scan.tile_count,
         bottle_count=scan.bottle_count,
+        raw_bottle_count=scan.raw_bottle_count or 0,
         exact_match_count=scan.exact_match_count,
         likely_match_count=scan.likely_match_count,
         near_miss_count=scan.near_miss_count,
+        enrichment_status=scan.enrichment_status or "none",
+        enriched_count=scan.enriched_count or 0,
+        provider=scan.provider,
         model_used=scan.model_used,
         processing_ms=scan.processing_ms,
+        yolo_latency_ms=scan.yolo_latency_ms,
+        clairic_latency_ms=scan.clairic_latency_ms,
+        vlm_passes=scan.vlm_passes,
+        vlm_input_tokens=scan.vlm_input_tokens,
+        vlm_image_tokens=scan.vlm_image_tokens,
+        vlm_truncated=bool(scan.vlm_truncated),
         error_message=scan.error_message,
         created_at=scan.created_at,
         completed_at=scan.completed_at,
@@ -104,7 +130,11 @@ async def _hydrate_scan_detail(db: AsyncSession, scan_id: str) -> ScanDetailOut:
         await db.scalars(
             select(DetectedBottle)
             .where(DetectedBottle.scan_id == scan_id)
-            .order_by(DetectedBottle.box_ymin.asc(), DetectedBottle.box_xmin.asc())
+            .order_by(
+                DetectedBottle.crop_index.asc().nullslast(),
+                DetectedBottle.box_ymin.asc(),
+                DetectedBottle.box_xmin.asc(),
+            )
         )
     )
     bottle_out_map = {b.id: _bottle_to_out(b) for b in bottles}
@@ -139,6 +169,9 @@ async def _hydrate_scan_detail(db: AsyncSession, scan_id: str) -> ScanDetailOut:
                 wishlist_item_notes=item.notes,
                 match_type=m.match_type,  # type: ignore[arg-type]
                 confidence=m.confidence,
+                p_null=m.p_null,
+                spotted_age=m.spotted_age,
+                tile_index=m.tile_index,
                 fuzzy_score=m.fuzzy_score,
                 reason=m.reason,
                 variant_diff=m.variant_diff,
@@ -148,10 +181,40 @@ async def _hydrate_scan_detail(db: AsyncSession, scan_id: str) -> ScanDetailOut:
 
     matches_out.sort(key=lambda m: (rank.get(m.match_type, 3), -m.confidence, -m.fuzzy_score))
 
+    wl_stmt = (
+        select(WishlistItem, Wishlist.name)
+        .join(Wishlist, Wishlist.id == WishlistItem.wishlist_id)
+        .where(WishlistItem.status != "archived")
+        .order_by(WishlistItem.created_at.desc())
+    )
+    if scan.wishlist_id is not None:
+        wl_stmt = wl_stmt.where(WishlistItem.wishlist_id == scan.wishlist_id)
+    wl_rows = (await db.execute(wl_stmt)).all()
+    wishlist_items_out = [
+        WishlistItemOut(
+            id=item.id,
+            wishlist_id=item.wishlist_id,
+            wishlist_name=wl_name,
+            name=item.name,
+            normalized_name=item.normalized_name,
+            brand=item.brand,
+            category=item.category,
+            target_price=item.target_price,
+            priority=item.priority,  # type: ignore[arg-type]
+            status=item.status,  # type: ignore[arg-type]
+            notes=item.notes,
+            found_at=item.found_at,
+            created_at=item.created_at,
+            updated_at=item.updated_at,
+        )
+        for item, wl_name in wl_rows
+    ]
+
     summary = _scan_to_summary(scan, wishlist_name)
     return ScanDetailOut(
         **summary.model_dump(),
         detected_bottles=list(bottle_out_map.values()),
+        wishlist_items=wishlist_items_out,
         matches=matches_out,
     )
 
@@ -256,23 +319,33 @@ async def stream_scan_events(
         "exact_match_count": scan.exact_match_count,
         "likely_match_count": scan.likely_match_count,
         "near_miss_count": scan.near_miss_count,
+        "enrichment_status": scan.enrichment_status or "none",
+        "enriched_count": scan.enriched_count or 0,
         "error_message": scan.error_message,
     }
 
-    async def event_generator():
-        yield f"data: {json.dumps(initial_payload)}\n\n"
-        if initial_payload["status"] in ("completed", "failed"):
-            return
+    def _is_stream_done(ev: dict[str, object]) -> bool:
+        st = ev.get("status")
+        if st == "failed":
+            return True
+        if st == "completed":
+            return ev.get("enrichment_status") != "enriching"
+        return False
 
+    async def event_generator():
         queue = worker.event_hub.subscribe(scan_id)
         try:
+            yield f"data: {json.dumps(initial_payload)}\n\n"
+            if _is_stream_done(initial_payload):
+                return
+
             while True:
                 if await request.is_disconnected():
                     break
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=15.0)
                     yield f"data: {json.dumps(event)}\n\n"
-                    if event.get("status") in ("completed", "failed"):
+                    if _is_stream_done(event):
                         break
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
@@ -331,6 +404,8 @@ async def retry_scan(
     scan.status = "queued"
     scan.progress_pct = 2
     scan.progress_message = "Re-queued for background analysis…"
+    scan.enrichment_status = "none"
+    scan.enriched_count = 0
     scan.error_message = None
     scan.completed_at = None
     await db.commit()

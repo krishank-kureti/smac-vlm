@@ -9,7 +9,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from typing import Literal
+
 from PIL import Image
+from rapidfuzz import fuzz
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -19,15 +22,33 @@ from app.services.image_ops import (
     ProjectedDetection,
     clamp_box,
     deduplicate_detections,
+    enhance_crop_clahe_for_clairic,
     enhance_curved_label_crop,
     extract_bottle_crop,
+    extract_yolo_bottle_crop,
     generate_shelf_tiles,
     image_to_jpeg_bytes,
     is_clipped_at_internal_edge,
     project_box_to_full_image,
 )
-from app.services.matcher import generate_candidate_pairs, match_bottles_to_wishlist
-from app.services.vlm_client import GeminiVLMClient, VLMClient
+from app.services.bottle_enrichment import BottleEnrichmentService
+from app.services.matcher import (
+    core_matching_text,
+    detect_variant_difference,
+    extract_bottle_attributes,
+    generate_candidate_pairs,
+    match_bottles_to_wishlist,
+    normalize_bottle_name,
+)
+from app.services.vlm_client import (
+    BottleCropInput,
+    ClairicCropAnalysis,
+    ClairicCropNameRead,
+    ClairicVLMClient,
+    GeminiVLMClient,
+    VLMClient,
+)
+from app.services.yolo_detector import BottleDetector, YoloBottleBox, YoloBottleDetector
 
 logger = logging.getLogger(__name__)
 
@@ -43,10 +64,13 @@ class ScanProgressEvent:
     exact_match_count: int = 0
     likely_match_count: int = 0
     near_miss_count: int = 0
+    enrichment_status: str = "none"
+    enriched_count: int = 0
     error_message: str | None = None
+    preview_boxes: list[list[int]] | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        data: dict[str, object] = {
             "scan_id": self.scan_id,
             "status": self.status,
             "progress_pct": self.progress_pct,
@@ -56,8 +80,13 @@ class ScanProgressEvent:
             "exact_match_count": self.exact_match_count,
             "likely_match_count": self.likely_match_count,
             "near_miss_count": self.near_miss_count,
+            "enrichment_status": self.enrichment_status,
+            "enriched_count": self.enriched_count,
             "error_message": self.error_message,
         }
+        if self.preview_boxes is not None:
+            data["preview_boxes"] = self.preview_boxes
+        return data
 
 
 class ScanEventHub:
@@ -101,19 +130,36 @@ class ScanWorker:
         settings: Settings,
         upload_dir: Path,
         vlm_client: VLMClient | None = None,
+        clairic_client: ClairicVLMClient | None = None,
+        bottle_detector: BottleDetector | None = None,
+        enrichment_service: BottleEnrichmentService | None = None,
     ) -> None:
         self.session_factory = session_factory
         self.settings = settings
         self.upload_dir = upload_dir
         self._injected_vlm = vlm_client
+        self._injected_clairic = clairic_client
+        self._injected_detector = bottle_detector
+        self._injected_enrichment = enrichment_service
+        self._yolo_detector: YoloBottleDetector | None = None
+        self._enrichment_service: BottleEnrichmentService | None = None
         self.event_hub = ScanEventHub()
         self._queue: asyncio.Queue[str] = asyncio.Queue()
         self._tasks: list[asyncio.Task[None]] = []
+        self._enrichment_tasks: set[asyncio.Task[None]] = set()
         self._active_scan_ids: set[str] = set()
 
     @property
     def active_count(self) -> int:
         return len(self._active_scan_ids) + self._queue.qsize()
+
+    @property
+    def active_provider(self) -> Literal["gemini", "clairic_yolo"]:
+        if self._injected_clairic is not None or self._injected_detector is not None:
+            return "clairic_yolo"
+        if self._injected_vlm is not None:
+            return "gemini"
+        return self.settings.vlm_provider
 
     def get_vlm_client(self) -> VLMClient | None:
         if self._injected_vlm is not None:
@@ -129,6 +175,38 @@ class ScanWorker:
             timeout_seconds=self.settings.vlm_timeout_seconds,
         )
 
+    def get_clairic_client(self) -> ClairicVLMClient | None:
+        if self._injected_clairic is not None:
+            return self._injected_clairic
+        if not self.settings.is_clairic_configured:
+            return None
+        return ClairicVLMClient(
+            account_id=self.settings.cloudflare_account_id.strip(),
+            api_token=self.settings.cloudflare_api_token.strip(),
+            model=self.settings.clairic_model,
+            timeout_seconds=self.settings.clairic_timeout_seconds,
+            crop_batch_size=self.settings.clairic_crop_batch_size,
+        )
+
+    def get_bottle_detector(self) -> BottleDetector:
+        if self._injected_detector is not None:
+            return self._injected_detector
+        if self._yolo_detector is None:
+            self._yolo_detector = YoloBottleDetector(
+                weights_path=self.settings.resolved_yolo_weights_path,
+                imgsz=self.settings.yolo_imgsz,
+                conf=self.settings.yolo_conf,
+                device=self.settings.yolo_device,
+            )
+        return self._yolo_detector
+
+    def get_enrichment_service(self) -> BottleEnrichmentService:
+        if self._injected_enrichment is not None:
+            return self._injected_enrichment
+        if self._enrichment_service is None:
+            self._enrichment_service = BottleEnrichmentService(settings=self.settings)
+        return self._enrichment_service
+
     async def start(self) -> None:
         await self._recover_interrupted_scans()
         worker_count = max(1, self.settings.scan_worker_concurrency)
@@ -140,9 +218,13 @@ class ScanWorker:
     async def stop(self) -> None:
         for task in self._tasks:
             task.cancel()
-        if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+        for task in list(self._enrichment_tasks):
+            task.cancel()
+        all_tasks = [*self._tasks, *self._enrichment_tasks]
+        if all_tasks:
+            await asyncio.gather(*all_tasks, return_exceptions=True)
         self._tasks.clear()
+        self._enrichment_tasks.clear()
 
     def enqueue(self, scan_id: str) -> None:
         self._queue.put_nowait(scan_id)
@@ -152,11 +234,25 @@ class ScanWorker:
         async with self.session_factory() as session:
             result = await session.scalars(select(Scan).where(Scan.status.in_(in_flight)))
             stale = list(result)
+            dirty = False
             if stale:
                 for scan in stale:
                     scan.status = "failed"
                     scan.progress_message = "Interrupted by server restart"
                     scan.error_message = "Scan was interrupted when the backend stopped. Click Retry to run again."
+                dirty = True
+
+            stale_enrich = list(
+                await session.scalars(
+                    select(Scan).where(Scan.enrichment_status == "enriching")
+                )
+            )
+            if stale_enrich:
+                for scan in stale_enrich:
+                    scan.enrichment_status = "partial"
+                dirty = True
+
+            if dirty:
                 await session.commit()
 
     async def _worker_loop(self, worker_idx: int) -> None:
@@ -183,6 +279,7 @@ class ScanWorker:
         message: str,
         tile_count: int | None = None,
         bottle_count: int | None = None,
+        preview_boxes: list[list[int]] | None = None,
     ) -> None:
         async with self.session_factory() as session:
             scan = await session.get(Scan, scan_id)
@@ -208,6 +305,7 @@ class ScanWorker:
                     exact_match_count=scan.exact_match_count,
                     likely_match_count=scan.likely_match_count,
                     near_miss_count=scan.near_miss_count,
+                    preview_boxes=preview_boxes,
                 )
             )
 
@@ -246,6 +344,10 @@ class ScanWorker:
 
     async def process_scan(self, scan_id: str) -> None:
         started = time.perf_counter()
+        if self.active_provider == "clairic_yolo":
+            await self._process_scan_clairic_yolo(scan_id, started)
+            return
+
         vlm = self.get_vlm_client()
         if vlm is None:
             await self._mark_failed(
@@ -512,8 +614,15 @@ class ScanWorker:
             scan.exact_match_count = exact_cnt
             scan.likely_match_count = likely_cnt
             scan.near_miss_count = near_cnt
+            scan.provider = "gemini"
             scan.model_used = vlm.model_name
             scan.processing_ms = elapsed_ms
+            scan.yolo_latency_ms = None
+            scan.clairic_latency_ms = None
+            scan.vlm_passes = None
+            scan.vlm_input_tokens = None
+            scan.vlm_image_tokens = None
+            scan.vlm_truncated = False
             scan.error_message = None
             scan.completed_at = datetime.now(timezone.utc)
             await session.commit()
@@ -531,6 +640,593 @@ class ScanWorker:
                     near_miss_count=near_cnt,
                 )
             )
+
+    @staticmethod
+    def _format_clairic_age(age: float | None) -> str | None:
+        if age is None or age <= 0:
+            return None
+        return str(int(age)) if float(age).is_integer() else f"{age:g}"
+
+    @staticmethod
+    def _extract_brand_prefix(name: str) -> str | None:
+        tokens = [t for t in name.strip().split() if t]
+        if not tokens:
+            return None
+        if tokens[0].lower() == "the" and len(tokens) >= 2:
+            return f"{tokens[0]} {tokens[1]}"
+        return tokens[0]
+
+    @classmethod
+    def _is_duplicate_bottle_read(cls, name_a: str, name_b: str) -> bool:
+        """Return True iff two Clairic bottle name reads represent the same unique bottle expression."""
+        norm_a = normalize_bottle_name(name_a)
+        norm_b = normalize_bottle_name(name_b)
+        if not norm_a or not norm_b:
+            return False
+        if norm_a == norm_b:
+            return True
+
+        attrs_a = extract_bottle_attributes(name_a)
+        attrs_b = extract_bottle_attributes(name_b)
+
+        # Never merge distinct age statements, vintages, proofs, or variant expressions
+        if detect_variant_difference(attrs_a, attrs_b) is not None:
+            return False
+        if attrs_a.ages != attrs_b.ages or attrs_a.vintages != attrs_b.vintages:
+            return False
+        if attrs_a.proofs != attrs_b.proofs:
+            return False
+
+        core_a = " ".join(t for t in core_matching_text(name_a).split() if t not in {"year", "years", "old", "aged"})
+        core_b = " ".join(t for t in core_matching_text(name_b).split() if t not in {"year", "years", "old", "aged"})
+        if core_a == core_b:
+            return True
+
+        # Require brand-token affinity so unrelated whiskies of similar length never collapse
+        toks_a = [t for t in core_a.split() if len(t) >= 3 and not t.isdigit()]
+        toks_b = [t for t in core_b.split() if len(t) >= 3 and not t.isdigit()]
+        if not toks_a or not toks_b:
+            return False
+        brand_sim = fuzz.ratio(toks_a[0], toks_b[0])
+        if brand_sim < 78.0:
+            return False
+
+        return fuzz.ratio(core_a, core_b) >= 84.0
+
+    @classmethod
+    def _deduplicate_clairic_crops(
+        cls,
+        *,
+        yolo_boxes: list[YoloBottleBox],
+        bottle_ids: list[str],
+        crop_rel_paths: list[str],
+        bottle_reads: dict[int, ClairicCropNameRead],
+    ) -> tuple[
+        list[tuple[str, YoloBottleBox, str, ClairicCropNameRead | None]],
+        list[str],
+    ]:
+        """
+        Drop duplicate repeated bottles on the shelf, keeping only the single highest-confidence
+        (then sharpest/largest-box) crop per unique bottle expression.
+        Returns (kept_entries_in_shelf_order, dropped_crop_rel_paths).
+        """
+        Entry = tuple[str, YoloBottleBox, str, ClairicCropNameRead | None]
+
+        def _quality_key(entry: Entry) -> tuple[int, float, int, int]:
+            _bid, ybox, _rel, read = entry
+            has_name = 1 if (read is not None and bool(read.name)) else 0
+            not_low = 1 if (read is not None and not read.low_confidence) else 0
+            conf = read.confidence if read is not None else ybox.confidence
+            area = max(0, ybox.box_2d[2] - ybox.box_2d[0]) * max(0, ybox.box_2d[3] - ybox.box_2d[1])
+            return (has_name * 2 + not_low, conf, area, -ybox.crop_index)
+
+        groups: list[list[Entry]] = []
+        unreadable_entries: list[Entry] = []
+
+        for b_id, ybox, crop_rel in zip(bottle_ids, yolo_boxes, crop_rel_paths):
+            read = bottle_reads.get(ybox.crop_index)
+            entry: Entry = (b_id, ybox, crop_rel, read)
+            if read is None or not read.name:
+                unreadable_entries.append(entry)
+                continue
+
+            matched_group: list[Entry] | None = None
+            for grp in groups:
+                rep_read = grp[0][3]
+                if rep_read is not None and rep_read.name and cls._is_duplicate_bottle_read(read.name, rep_read.name):
+                    matched_group = grp
+                    break
+
+            if matched_group is not None:
+                matched_group.append(entry)
+            else:
+                groups.append([entry])
+
+        kept: list[Entry] = list(unreadable_entries)
+        dropped_paths: list[str] = []
+
+        for grp in groups:
+            winner = max(grp, key=_quality_key)
+            kept.append(winner)
+            for entry in grp:
+                if entry is not winner:
+                    dropped_paths.append(entry[2])
+
+        # Preserve deterministic top-to-bottom, left-to-right shelf order
+        kept.sort(key=lambda e: e[1].crop_index)
+        return kept, dropped_paths
+
+    async def _build_clairic_local_matches(
+        self,
+        *,
+        scan_id: str,
+        bottles: list[DetectedBottle],
+        wishlist_items: list[WishlistItem],
+    ) -> list[ScanMatch]:
+        """Run instant local deterministic/fuzzy matching with age/variant & low-confidence guardrails."""
+        if not bottles or not wishlist_items:
+            return []
+
+        raw_matches = await match_bottles_to_wishlist(bottles, wishlist_items, vlm_client=None)
+        bottle_by_id = {b.id: b for b in bottles}
+        db_matches: list[ScanMatch] = []
+
+        for m in raw_matches:
+            bottle = bottle_by_id.get(m.detected_bottle_id)
+            match_type = m.match_type
+            reason = m.reason
+            p_null = bottle.p_null if bottle is not None else None
+            spotted_age: float | None = None
+            if bottle is not None and bottle.age_or_vintage:
+                try:
+                    spotted_age = float(bottle.age_or_vintage)
+                except ValueError:
+                    spotted_age = None
+
+            # Never stamp a low-confidence guess as an exact match
+            if bottle is not None and bottle.low_confidence and match_type == "exact":
+                match_type = "likely"
+                reason = f"{reason} (downgraded from exact due to low-confidence label read)"
+
+            db_matches.append(
+                ScanMatch(
+                    scan_id=scan_id,
+                    detected_bottle_id=m.detected_bottle_id,
+                    wishlist_item_id=m.wishlist_item_id,
+                    match_type=match_type,
+                    confidence=m.confidence,
+                    p_null=p_null,
+                    spotted_age=spotted_age,
+                    tile_index=None,
+                    fuzzy_score=m.fuzzy_score,
+                    reason=reason,
+                    variant_diff=m.variant_diff,
+                )
+            )
+
+        return db_matches
+
+    def _build_clairic_yolo_bottles(
+        self,
+        *,
+        scan_id: str,
+        kept_entries: list[tuple[str, YoloBottleBox, str, ClairicCropNameRead | None]],
+        enrichment_pending: bool,
+    ) -> list[DetectedBottle]:
+        db_bottles: list[DetectedBottle] = []
+        for b_id, ybox, crop_rel, read in kept_entries:
+            c_idx = ybox.crop_index
+            has_name = read is not None and bool(read.name)
+            canonical = read.name if (read is not None and read.name) else f"Unreadable Bottle #{c_idx + 1}"
+            attrs = extract_bottle_attributes(canonical) if has_name else None
+            age_str: str | None = None
+            if attrs is not None:
+                if attrs.ages:
+                    age_str = str(sorted(attrs.ages)[0])
+                elif attrs.vintages:
+                    age_str = str(sorted(attrs.vintages)[0])
+
+            brand = self._extract_brand_prefix(canonical) if has_name else None
+            conf = read.confidence if read is not None else round(ybox.confidence * 0.5, 2)
+            low_conf = read.low_confidence if read is not None else True
+            p_null = read.p_null if read is not None else None
+            used_guess = read.used_guess if read is not None else False
+
+            cue_bits = [f"YOLO11s crop #{c_idx + 1} ({round(ybox.confidence * 100)}% det)"]
+            if used_guess:
+                cue_bits.append("low-confidence guess")
+            elif low_conf:
+                cue_bits.append("low confidence")
+
+            db_bottles.append(
+                DetectedBottle(
+                    id=b_id,
+                    scan_id=scan_id,
+                    canonical_name=canonical,
+                    brand=brand,
+                    expression=None,
+                    age_or_vintage=age_str,
+                    abv=None,
+                    crop_index=c_idx,
+                    tile_index=None,
+                    category="Whisky" if has_name else None,
+                    raw_visible_text=read.name if (read is not None and read.name) else None,
+                    visual_cues=" · ".join(cue_bits),
+                    confidence=round(max(0.0, min(1.0, conf)), 2),
+                    low_confidence=low_conf,
+                    p_null=p_null,
+                    curved_or_occluded=low_conf,
+                    refined_via_crop=False,
+                    enrichment_status="pending" if (enrichment_pending and has_name) else "none",
+                    box_ymin=ybox.box_2d[0],
+                    box_xmin=ybox.box_2d[1],
+                    box_ymax=ybox.box_2d[2],
+                    box_xmax=ybox.box_2d[3],
+                    crop_path=crop_rel,
+                )
+            )
+        return db_bottles
+
+    def _spawn_enrichment_task(self, scan_id: str) -> None:
+        task = asyncio.create_task(
+            self._enrich_scan_background(scan_id),
+            name=f"smac-enrich-{scan_id[:8]}",
+        )
+        self._enrichment_tasks.add(task)
+        task.add_done_callback(self._enrichment_tasks.discard)
+
+    async def _enrich_scan_background(self, scan_id: str) -> None:
+        """
+        Phase 2 non-blocking enrichment:
+        SQLite bottle_catalog cache -> parallel free whisky APIs -> single batched cheapest Gemini fallback.
+        Streams final updated bottle details + refreshed wishlist matches via SSE when done.
+        """
+        t0 = time.perf_counter()
+        try:
+            async with self.session_factory() as session:
+                scan = await session.get(Scan, scan_id)
+                if scan is None:
+                    return
+                bottles = list(
+                    await session.scalars(
+                        select(DetectedBottle)
+                        .where(DetectedBottle.scan_id == scan_id)
+                        .order_by(DetectedBottle.crop_index.asc().nullslast())
+                    )
+                )
+                wishlist_items = await self._load_target_wishlist_items(session, scan.wishlist_id)
+
+                candidate_names = [
+                    b.canonical_name
+                    for b in bottles
+                    if b.enrichment_status == "pending"
+                    and b.canonical_name
+                    and not b.canonical_name.lower().startswith("unreadable bottle")
+                ]
+
+                enriched_map = {}
+                if candidate_names:
+                    svc = self.get_enrichment_service()
+                    enriched_map = await svc.enrich_bottles(session, candidate_names)
+
+                enriched_cnt = 0
+                for b in bottles:
+                    if b.enrichment_status != "pending":
+                        continue
+                    norm_key = normalize_bottle_name(b.canonical_name)
+                    info = enriched_map.get(norm_key)
+                    if info is not None and info.found:
+                        if not b.raw_visible_text:
+                            b.raw_visible_text = b.canonical_name
+                        if info.canonical_name:
+                            b.canonical_name = info.canonical_name
+                        if info.distillery:
+                            b.distillery = info.distillery
+                            b.brand = info.distillery
+                        if info.category:
+                            b.category = info.category
+                        if info.region:
+                            b.region = info.region
+                        if info.country:
+                            b.country = info.country
+                        if info.age_years is not None and not b.age_or_vintage:
+                            b.age_or_vintage = self._format_clairic_age(info.age_years)
+                        if info.abv is not None:
+                            b.abv = info.abv
+                        if info.cask_type:
+                            b.cask_type = info.cask_type
+                        if info.tasting_notes:
+                            b.tasting_notes = info.tasting_notes
+                        if info.avg_price_usd is not None:
+                            b.avg_price_usd = info.avg_price_usd
+                        if info.price_range:
+                            b.price_range = info.price_range
+                        b.enrichment_source = info.source
+                        b.enrichment_url = info.source_url
+                        b.enrichment_status = "enriched"
+                        enriched_cnt += 1
+                    else:
+                        b.enrichment_status = "not_found"
+
+                # Re-run instant local wishlist matching now that OCR typos may have been normalized
+                refreshed_matches = await self._build_clairic_local_matches(
+                    scan_id=scan_id,
+                    bottles=bottles,
+                    wishlist_items=wishlist_items,
+                )
+                await session.execute(delete(ScanMatch).where(ScanMatch.scan_id == scan_id))
+                session.add_all(refreshed_matches)
+
+                exact_cnt = sum(1 for m in refreshed_matches if m.match_type == "exact")
+                likely_cnt = sum(1 for m in refreshed_matches if m.match_type == "likely")
+                near_cnt = sum(1 for m in refreshed_matches if m.match_type == "near_miss")
+
+                scan.exact_match_count = exact_cnt
+                scan.likely_match_count = likely_cnt
+                scan.near_miss_count = near_cnt
+                scan.enriched_count = enriched_cnt
+                scan.enrichment_status = "completed"
+                await session.commit()
+
+                elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                logger.info(
+                    "Background enrichment for scan %s finished in %dms (%d/%d bottles enriched)",
+                    scan_id,
+                    elapsed_ms,
+                    enriched_cnt,
+                    len(bottles),
+                )
+
+                self.event_hub.publish(
+                    ScanProgressEvent(
+                        scan_id=scan_id,
+                        status="completed",
+                        progress_pct=100,
+                        progress_message=scan.progress_message,
+                        tile_count=scan.tile_count,
+                        bottle_count=scan.bottle_count,
+                        exact_match_count=exact_cnt,
+                        likely_match_count=likely_cnt,
+                        near_miss_count=near_cnt,
+                        enrichment_status="completed",
+                        enriched_count=enriched_cnt,
+                    )
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Background enrichment failed for scan %s", scan_id)
+            try:
+                async with self.session_factory() as session:
+                    scan = await session.get(Scan, scan_id)
+                    if scan is not None:
+                        scan.enrichment_status = "partial"
+                        await session.commit()
+                        self.event_hub.publish(
+                            ScanProgressEvent(
+                                scan_id=scan_id,
+                                status="completed",
+                                progress_pct=100,
+                                progress_message=scan.progress_message,
+                                tile_count=scan.tile_count,
+                                bottle_count=scan.bottle_count,
+                                exact_match_count=scan.exact_match_count,
+                                likely_match_count=scan.likely_match_count,
+                                near_miss_count=scan.near_miss_count,
+                                enrichment_status="partial",
+                                enriched_count=scan.enriched_count or 0,
+                            )
+                        )
+            except Exception:
+                logger.debug("Failed to update partial enrichment state for scan %s", scan_id)
+
+    async def _process_scan_clairic_yolo(self, scan_id: str, started: float) -> None:
+        clairic = self.get_clairic_client()
+        if clairic is None:
+            await self._mark_failed(
+                scan_id,
+                "CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are not configured in backend/.env for VLM_PROVIDER=clairic_yolo.",
+            )
+            return
+
+        async with self.session_factory() as session:
+            scan = await session.get(Scan, scan_id)
+            if scan is None:
+                return
+            image_abs = self.upload_dir / scan.image_path
+            wishlist_id = scan.wishlist_id
+            wishlist_items = await self._load_target_wishlist_items(session, wishlist_id)
+
+        if not image_abs.exists():
+            await self._mark_failed(scan_id, "Uploaded image file could not be found on disk.")
+            return
+
+        # --- Stage 1: Local YOLO11s Bottle Detection ---
+        await self._update_progress(
+            scan_id,
+            status="detecting",
+            progress_pct=16,
+            message="Detecting shelf bottles locally with YOLO11s…",
+        )
+
+        img = await asyncio.to_thread(lambda: Image.open(image_abs).convert("RGB"))
+        detector = self.get_bottle_detector()
+        yolo_res = await asyncio.to_thread(detector.detect_bottles, img)
+        yolo_boxes = yolo_res.boxes
+        preview_boxes = [list(b.box_2d) for b in yolo_boxes]
+
+        await self._update_progress(
+            scan_id,
+            status="refining",
+            progress_pct=38,
+            message=(
+                f"YOLO11s found {len(yolo_boxes)} {'bottle' if len(yolo_boxes) == 1 else 'bottles'} "
+                f"in {yolo_res.latency_ms}ms — cropping & enhancing labels…"
+            ),
+            bottle_count=len(yolo_boxes),
+            preview_boxes=preview_boxes,
+        )
+
+        crops_dir = self.upload_dir / scan_id / "crops"
+        crops_dir.mkdir(parents=True, exist_ok=True)
+        bottle_ids = [str(uuid.uuid4()) for _ in yolo_boxes]
+
+        def _prepare_crops() -> tuple[list[str], list[BottleCropInput]]:
+            rels: list[str] = []
+            inputs: list[BottleCropInput] = []
+            for b_id, ybox in zip(bottle_ids, yolo_boxes):
+                crop_img = extract_yolo_bottle_crop(
+                    img,
+                    ybox.box_2d,
+                    padding=0.05,
+                    max_height=self.settings.clairic_crop_max_height,
+                )
+                rel = f"{scan_id}/crops/{b_id}.jpg"
+                crop_img.save(self.upload_dir / rel, format="JPEG", quality=88, optimize=True)
+                clahe_bytes, cw, ch = enhance_crop_clahe_for_clairic(crop_img)
+                rels.append(rel)
+                inputs.append(
+                    BottleCropInput(
+                        crop_index=ybox.crop_index,
+                        jpeg_bytes=clahe_bytes,
+                        width=cw,
+                        height=ch,
+                    )
+                )
+            return rels, inputs
+
+        crop_rel_paths, crop_inputs = await asyncio.to_thread(_prepare_crops)
+
+        # --- Stage 2: Parallel Batched Clairic Shape C (1 name slot per bottle crop) ---
+        await self._update_progress(
+            scan_id,
+            status="matching",
+            progress_pct=64,
+            message=f"Reading {len(crop_inputs)} bottle names in parallel via Cloudflare Clairic…",
+            bottle_count=len(yolo_boxes),
+            preview_boxes=preview_boxes,
+        )
+
+        analysis = await clairic.analyze_bottle_crops(crops=crop_inputs)
+
+        # Drop duplicate repeated bottles on the shelf, keeping the clearest crop per unique bottle
+        kept_entries, dropped_crop_paths = self._deduplicate_clairic_crops(
+            yolo_boxes=yolo_boxes,
+            bottle_ids=bottle_ids,
+            crop_rel_paths=crop_rel_paths,
+            bottle_reads=analysis.bottle_reads,
+        )
+
+        if dropped_crop_paths:
+            def _cleanup_dropped() -> None:
+                for rel in dropped_crop_paths:
+                    try:
+                        (self.upload_dir / rel).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+            await asyncio.to_thread(_cleanup_dropped)
+
+        will_enrich = self.settings.enrichment_enabled and any(
+            read is not None and bool(read.name) for _, _, _, read in kept_entries
+        )
+        db_bottles = self._build_clairic_yolo_bottles(
+            scan_id=scan_id,
+            kept_entries=kept_entries,
+            enrichment_pending=will_enrich,
+        )
+        db_matches = await self._build_clairic_local_matches(
+            scan_id=scan_id,
+            bottles=db_bottles,
+            wishlist_items=wishlist_items,
+        )
+
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        exact_cnt = sum(1 for m in db_matches if m.match_type == "exact")
+        likely_cnt = sum(1 for m in db_matches if m.match_type == "likely")
+        near_cnt = sum(1 for m in db_matches if m.match_type == "near_miss")
+        enrichment_state = "enriching" if will_enrich else "none"
+
+        logger.info(
+            "clairic_yolo scan %s Phase 1 completed in %dms (yolo_latency_ms=%d, clairic_latency_ms=%d, "
+            "raw_bottles=%d, unique_bottles=%d, matches_found=%d, near_misses=%d, clairic_passes=%d, "
+            "input_tokens=%d, image_tokens=%d, truncated=%s, enrichment=%s)",
+            scan_id,
+            elapsed_ms,
+            yolo_res.latency_ms,
+            analysis.usage.clairic_latency_ms,
+            len(yolo_boxes),
+            len(db_bottles),
+            exact_cnt + likely_cnt,
+            near_cnt,
+            analysis.usage.passes,
+            analysis.usage.input_tokens,
+            analysis.usage.image_tokens,
+            analysis.usage.truncated,
+            enrichment_state,
+        )
+
+        async with self.session_factory() as session:
+            scan = await session.get(Scan, scan_id)
+            if scan is None:
+                return
+
+            await session.execute(delete(ScanMatch).where(ScanMatch.scan_id == scan_id))
+            await session.execute(delete(DetectedBottle).where(DetectedBottle.scan_id == scan_id))
+
+            session.add_all(db_bottles)
+            session.add_all(db_matches)
+
+            trunc_note = " (truncated warning)" if analysis.usage.truncated else ""
+            dedup_note = (
+                f" ({len(yolo_boxes)} spotted)" if len(yolo_boxes) > len(db_bottles) else ""
+            )
+            scan.status = "completed"
+            scan.progress_pct = 100
+            scan.progress_message = (
+                f"Found {len(db_bottles)} unique bottles{dedup_note} · {exact_cnt + likely_cnt} matches · "
+                f"{near_cnt} near misses{trunc_note}"
+            )
+            scan.tile_count = 0
+            scan.bottle_count = len(db_bottles)
+            scan.raw_bottle_count = len(yolo_boxes)
+            scan.exact_match_count = exact_cnt
+            scan.likely_match_count = likely_cnt
+            scan.near_miss_count = near_cnt
+            scan.enrichment_status = enrichment_state
+            scan.enriched_count = 0
+            scan.provider = "clairic_yolo"
+            scan.model_used = f"yolo11s + {analysis.model_used}"
+            scan.processing_ms = elapsed_ms
+            scan.yolo_latency_ms = yolo_res.latency_ms
+            scan.clairic_latency_ms = analysis.usage.clairic_latency_ms
+            scan.vlm_passes = analysis.usage.passes
+            scan.vlm_input_tokens = analysis.usage.input_tokens
+            scan.vlm_image_tokens = analysis.usage.image_tokens
+            scan.vlm_truncated = analysis.usage.truncated
+            scan.error_message = None
+            scan.completed_at = datetime.now(timezone.utc)
+            await session.commit()
+
+            self.event_hub.publish(
+                ScanProgressEvent(
+                    scan_id=scan_id,
+                    status="completed",
+                    progress_pct=100,
+                    progress_message=scan.progress_message,
+                    tile_count=0,
+                    bottle_count=scan.bottle_count,
+                    exact_match_count=exact_cnt,
+                    likely_match_count=likely_cnt,
+                    near_miss_count=near_cnt,
+                    enrichment_status=enrichment_state,
+                    enriched_count=0,
+                )
+            )
+
+        # Fire Phase 2 background enrichment asynchronously without blocking scan completion
+        if will_enrich:
+            self._spawn_enrichment_task(scan_id)
 
     def _select_bottles_for_refinement(
         self,
@@ -599,12 +1295,13 @@ class ScanWorker:
         wishlist_id: str | None,
         include_found: bool = False,
     ) -> None:
-        """Re-run Stage 3 wishlist matching on already-detected bottles without re-tiling the image."""
+        """Re-run wishlist matching for a completed scan using the active VLM provider."""
         async with self.session_factory() as session:
             scan = await session.get(Scan, scan_id)
             if scan is None:
                 raise LookupError("Scan not found")
 
+            image_abs = self.upload_dir / scan.image_path
             bottles = list(
                 await session.scalars(
                     select(DetectedBottle).where(DetectedBottle.scan_id == scan_id)
@@ -613,6 +1310,33 @@ class ScanWorker:
             wishlist_items = await self._load_target_wishlist_items(
                 session, wishlist_id, include_found=include_found
             )
+
+        if self.active_provider == "clairic_yolo":
+            db_matches = await self._build_clairic_local_matches(
+                scan_id=scan_id,
+                bottles=bottles,
+                wishlist_items=wishlist_items,
+            )
+            exact_cnt = sum(1 for m in db_matches if m.match_type == "exact")
+            likely_cnt = sum(1 for m in db_matches if m.match_type == "likely")
+            near_cnt = sum(1 for m in db_matches if m.match_type == "near_miss")
+
+            async with self.session_factory() as session:
+                scan = await session.get(Scan, scan_id)
+                if scan is None:
+                    return
+                await session.execute(delete(ScanMatch).where(ScanMatch.scan_id == scan_id))
+                session.add_all(db_matches)
+                scan.wishlist_id = wishlist_id
+                scan.exact_match_count = exact_cnt
+                scan.likely_match_count = likely_cnt
+                scan.near_miss_count = near_cnt
+                scan.progress_message = (
+                    f"Found {len(bottles)} unique bottles · {exact_cnt + likely_cnt} matches · "
+                    f"{near_cnt} near misses"
+                )
+                await session.commit()
+            return
 
         vlm = self.get_vlm_client()
         matches = await match_bottles_to_wishlist(bottles, wishlist_items, vlm_client=vlm)

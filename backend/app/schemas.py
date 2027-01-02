@@ -24,6 +24,8 @@ ScanStatusLiteral = Literal[
 
 class HealthOut(BaseModel):
     status: Literal["ok"] = "ok"
+    provider: Literal["gemini", "clairic_yolo"] = "gemini"
+    configured: bool = False
     gemini_configured: bool
     model: str
     refine_model: str
@@ -123,12 +125,27 @@ class DetectedBottleOut(BaseModel):
     brand: str | None
     expression: str | None
     age_or_vintage: str | None
+    abv: float | None = None
+    crop_index: int | None = None
+    tile_index: int | None = None
     category: str | None
     raw_visible_text: str | None
     visual_cues: str | None
     confidence: float
+    low_confidence: bool = False
+    p_null: float | None = None
     curved_or_occluded: bool
     refined_via_crop: bool
+    enrichment_status: str = "none"
+    distillery: str | None = None
+    region: str | None = None
+    country: str | None = None
+    cask_type: str | None = None
+    tasting_notes: str | None = None
+    avg_price_usd: float | None = None
+    price_range: str | None = None
+    enrichment_source: str | None = None
+    enrichment_url: str | None = None
     box_2d: list[int]  # [ymin, xmin, ymax, xmax] in 0..1000
     crop_url: str | None = None
 
@@ -147,6 +164,9 @@ class ScanMatchOut(BaseModel):
     wishlist_item_notes: str | None
     match_type: MatchTypeLiteral
     confidence: float
+    p_null: float | None = None
+    spotted_age: float | None = None
+    tile_index: int | None = None
     fuzzy_score: float
     reason: str
     variant_diff: str | None
@@ -167,11 +187,21 @@ class ScanSummaryOut(BaseModel):
     progress_message: str
     tile_count: int
     bottle_count: int
+    raw_bottle_count: int = 0
     exact_match_count: int
     likely_match_count: int
     near_miss_count: int
+    enrichment_status: str = "none"
+    enriched_count: int = 0
+    provider: str | None = None
     model_used: str | None
     processing_ms: int | None
+    yolo_latency_ms: int | None = None
+    clairic_latency_ms: int | None = None
+    vlm_passes: int | None = None
+    vlm_input_tokens: int | None = None
+    vlm_image_tokens: int | None = None
+    vlm_truncated: bool = False
     error_message: str | None
     created_at: datetime
     completed_at: datetime | None
@@ -179,6 +209,7 @@ class ScanSummaryOut(BaseModel):
 
 class ScanDetailOut(ScanSummaryOut):
     detected_bottles: list[DetectedBottleOut] = Field(default_factory=list)
+    wishlist_items: list[WishlistItemOut] = Field(default_factory=list)
     matches: list[ScanMatchOut] = Field(default_factory=list)
 
 

@@ -70,6 +70,102 @@ def image_to_jpeg_bytes(img: Image.Image, quality: int = 90) -> bytes:
     return buf.getvalue()
 
 
+def extract_yolo_bottle_crop(
+    img: Image.Image,
+    box_2d: list[int],
+    padding: float = 0.05,
+    max_height: int = 512,
+) -> Image.Image:
+    """
+    Crop a YOLO-detected bottle from the high-res shelf image with ~5% padding margin,
+    then resize proportionally so height <= max_height (keeping Clairic image tokens low).
+    """
+    w, h = img.size
+    y0, x0, y1, x1 = clamp_box(box_2d)
+
+    px_y0 = (y0 / 1000.0) * h
+    px_x0 = (x0 / 1000.0) * w
+    px_y1 = (y1 / 1000.0) * h
+    px_x1 = (x1 / 1000.0) * w
+
+    bw = max(8.0, px_x1 - px_x0)
+    bh = max(8.0, px_y1 - px_y0)
+
+    left = max(0, int(round(px_x0 - bw * padding)))
+    right = min(w, int(round(px_x1 + bw * padding)))
+    top = max(0, int(round(px_y0 - bh * padding)))
+    bottom = min(h, int(round(px_y1 + bh * padding)))
+
+    if right <= left:
+        right = min(w, left + 1)
+    if bottom <= top:
+        bottom = min(h, top + 1)
+
+    crop = img.crop((left, top, right, bottom)).convert("RGB")
+    cw, ch = crop.size
+    if ch > max_height:
+        scale = max_height / ch
+        crop = crop.resize(
+            (max(16, round(cw * scale)), max_height),
+            Image.Resampling.LANCZOS,
+        )
+    elif cw > max_height:
+        scale = max_height / cw
+        crop = crop.resize(
+            (max_height, max(16, round(ch * scale))),
+            Image.Resampling.LANCZOS,
+        )
+    return crop
+
+
+def enhance_crop_clahe_for_clairic(
+    crop: Image.Image,
+    quality: int = 85,
+    max_bytes: int = 3_800_000,
+) -> tuple[bytes, int, int]:
+    """
+    Apply gentle luminance-channel CLAHE glare/contrast enhancement to a bottle crop
+    and encode as inline JPEG bytes for Cloudflare Clairic.
+    """
+    rgb = crop.convert("RGB")
+    try:
+        import cv2
+
+        arr_rgb = np.asarray(rgb, dtype=np.uint8)
+        lab = cv2.cvtColor(arr_rgb, cv2.COLOR_RGB2LAB)
+        l_ch, a_ch, b_ch = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        l_enhanced = clahe.apply(l_ch)
+        merged_lab = cv2.merge((l_enhanced, a_ch, b_ch))
+        enhanced_rgb = cv2.cvtColor(merged_lab, cv2.COLOR_LAB2RGB)
+        enhanced = Image.fromarray(enhanced_rgb, mode="RGB").filter(
+            ImageFilter.UnsharpMask(radius=1.0, percent=115, threshold=3)
+        )
+    except Exception:
+        enhanced = enhance_curved_label_crop(rgb)
+
+    w, h = enhanced.size
+    encoded = image_to_jpeg_bytes(enhanced, quality=quality)
+    cur_q = quality
+    while len(encoded) > max_bytes and cur_q > 55:
+        cur_q -= 10
+        encoded = image_to_jpeg_bytes(enhanced, quality=cur_q)
+    return encoded, w, h
+
+
+def estimate_clairic_image_tokens(width: int, height: int) -> int:
+    """Clairic rounds each side to a multiple of 32px, counts 1 token per 32x32 patch + 2 markers."""
+    w_eff, h_eff = width, height
+    area = max(1, w_eff * h_eff)
+    if area < 65_536:
+        scale = (65_536 / area) ** 0.5
+        w_eff = round(w_eff * scale)
+        h_eff = round(h_eff * scale)
+    blocks_w = max(1, (w_eff + 31) // 32)
+    blocks_h = max(1, (h_eff + 31) // 32)
+    return (blocks_w * blocks_h) + 2
+
+
 def normalize_uploaded_image(
     raw_bytes: bytes,
     upload_root: Path,

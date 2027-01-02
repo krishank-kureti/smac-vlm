@@ -1,4 +1,4 @@
-import { ArrowUpRight, Loader2, RefreshCw, Trash2 } from "lucide-react";
+import { ArrowUpRight, Camera, RefreshCw, Trash2 } from "lucide-react";
 import { IN_FLIGHT_STATUSES, type ScanSummary } from "../types/api";
 
 interface ScanHistoryViewProps {
@@ -25,102 +25,177 @@ export function ScanHistoryView({
   onDeleteScan,
 }: ScanHistoryViewProps) {
   return (
-    <div className="mx-auto max-w-[1440px] px-4 sm:px-6 py-6 space-y-4">
-      <div className="flex items-baseline justify-between border-b border-[var(--border-hairline)] pb-3">
-        <div>
-          <h1 className="text-base font-medium tracking-tight text-[var(--ink-primary)]">
-            Scan History
+    <div className="mx-auto w-full max-w-[1280px] px-4 sm:px-8 py-8 space-y-6 animate-cellar-reveal">
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[var(--border-hairline)] pb-5">
+        <div className="space-y-1">
+          <h1 className="text-2xl font-medium tracking-[-0.02em] text-[var(--ink-primary)] leading-tight">
+            Scan history
           </h1>
-          <p className="text-xs text-[var(--ink-muted)]">
-            Persisted shelf photos, extracted bottle inventories, and wishlist matches
+          <p className="text-sm text-[var(--ink-secondary)]">
+            Photographed shelves, extracted bottle labels, and wishlist sightings
           </p>
         </div>
-        <span className="font-mono-tabular text-xs text-[var(--ink-muted)]">
-          {scans.length} {scans.length === 1 ? "scan" : "scans"}
+
+        <span className="font-mono text-xs text-[var(--ink-muted)]">
+          <span className="font-medium text-[var(--ink-primary)]">{scans.length}</span>{" "}
+          {scans.length === 1 ? "shelf scan" : "shelf scans"}
         </span>
       </div>
 
       {scans.length === 0 ? (
-        <div className="border border-dashed border-[var(--border-hairline)] bg-[var(--bg-surface)] p-14 text-center space-y-1.5">
-          <p className="text-xs font-medium text-[var(--ink-primary)]">No shelf scans yet</p>
-          <p className="text-[11px] text-[var(--ink-muted)]">
-            Upload a bar or store shelf photo from the Scan tab to start building your history.
-          </p>
+        <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-6 py-16 text-center space-y-3">
+          <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--ink-secondary)]">
+            <Camera strokeWidth={1.5} className="h-5 w-5" />
+          </div>
+          <div className="space-y-1 max-w-md mx-auto">
+            <h2 className="text-base font-medium text-[var(--ink-primary)]">
+              No shelves photographed yet
+            </h2>
+            <p className="text-sm text-[var(--ink-secondary)] leading-relaxed">
+              Upload a bar back or spirits shop photo in Scan to catalog bottles and check your
+              wishlists
+            </p>
+          </div>
         </div>
       ) : (
-        <div className="border border-[var(--border-hairline)] bg-[var(--bg-surface)] divide-y divide-[var(--border-hairline)]">
+        <div className="space-y-2">
           {scans.map((scan) => {
             const running = IN_FLIGHT_STATUSES.has(scan.status);
+            const enriching =
+              scan.status === "completed" && scan.enrichment_status === "enriching";
             const totalMatches = scan.exact_match_count + scan.likely_match_count;
+
             return (
               <div
                 key={scan.id}
                 onClick={() => onOpenScan(scan.id)}
-                className="group flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 hover:bg-[var(--bg-canvas)] transition-colors cursor-pointer"
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onOpenScan(scan.id);
+                  }
+                }}
+                className="group flex flex-col md:flex-row md:items-center justify-between gap-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 transition-colors duration-150 ease-unslop hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)]/50 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink-secondary)]"
               >
-                <div className="flex items-center gap-4 min-w-0">
-                  <img
-                    src={scan.thumbnail_url}
-                    alt={scan.original_filename}
-                    className="h-14 w-20 shrink-0 object-cover border border-[var(--border-hairline)] bg-[var(--bg-subtle)]"
-                  />
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <p className="truncate text-sm font-medium text-[var(--ink-primary)]">
+                <div className="flex items-start sm:items-center gap-4 min-w-0">
+                  <div className="relative h-20 w-28 shrink-0 overflow-hidden rounded-lg border border-[var(--border-hairline)] bg-[var(--stage-backdrop)]">
+                    <img
+                      src={scan.thumbnail_url}
+                      alt={scan.original_filename}
+                      className="h-full w-full object-cover"
+                    />
+                  </div>
+
+                  <div className="min-w-0 space-y-2">
+                    <div className="flex items-center gap-3 flex-wrap">
+                      <h2 className="font-mono text-sm font-medium leading-snug text-[var(--ink-primary)] truncate max-w-[260px] sm:max-w-md">
                         {scan.original_filename}
-                      </p>
+                      </h2>
+
                       {running && (
-                        <span className="inline-flex items-center gap-1 font-mono-tabular text-[10px] uppercase px-1.5 py-0.5 border border-[var(--match-likely-border)] bg-[var(--match-likely-bg)] text-[var(--match-likely)]">
-                          <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                          {scan.progress_pct}%
+                        <span className="inline-flex items-center gap-1.5 font-mono text-xs text-[var(--accent-brass)]">
+                          <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-brass)] animate-cellar-breathe" />
+                          <span>Scanning {scan.progress_pct}%</span>
                         </span>
                       )}
+
+                      {enriching && (
+                        <span className="inline-flex items-center gap-1.5 text-xs text-[var(--ink-secondary)]">
+                          <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-brass)] animate-cellar-breathe" />
+                          <span>Enriching notes</span>
+                        </span>
+                      )}
+
+                      {scan.status === "completed" && !enriching && (
+                        <span className="inline-flex items-center gap-1.5 text-xs text-[var(--ink-muted)]">
+                          <span className="h-1.5 w-1.5 rounded-full bg-[var(--match-exact)]" />
+                          <span>Completed</span>
+                        </span>
+                      )}
+
                       {scan.status === "failed" && (
-                        <span className="font-mono-tabular text-[10px] uppercase px-1.5 py-0.5 border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger)]">
-                          Failed
+                        <span className="inline-flex items-center gap-1.5 text-xs text-[var(--danger)]">
+                          <span className="h-1.5 w-1.5 rounded-full bg-[var(--danger)]" />
+                          <span>Failed</span>
                         </span>
                       )}
                     </div>
-                    <p className="font-mono-tabular text-[11px] text-[var(--ink-muted)]">
-                      {formatTimestamp(scan.created_at)} · Scope:{" "}
-                      {scan.wishlist_name ?? "All Wishlists"}
-                      {scan.processing_ms != null &&
-                        ` · ${(scan.processing_ms / 1000).toFixed(1)}s`}
-                    </p>
+
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--ink-muted)]">
+                      <span className="font-mono">{formatTimestamp(scan.created_at)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-[var(--ink-secondary)]">
+                        {scan.wishlist_name
+                          ? `Checked against ${scan.wishlist_name}`
+                          : "Checked against all wishlists"}
+                      </span>
+                      {scan.processing_ms != null && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono">{(scan.processing_ms / 1000).toFixed(1)}s</span>
+                        </>
+                      )}
+                    </div>
+
                     {scan.status === "failed" && scan.error_message && (
-                      <p className="text-xs text-[var(--danger)] truncate max-w-xl">
+                      <p className="text-xs text-[var(--danger)] line-clamp-1 max-w-xl">
                         {scan.error_message}
                       </p>
                     )}
-                    {running && (
-                      <p className="text-xs text-[var(--ink-secondary)] truncate">
-                        {scan.progress_message}
+
+                    {running && scan.progress_message && (
+                      <p className="text-xs text-[var(--ink-secondary)] line-clamp-1 max-w-xl">
+                        {scan.progress_message.replace(/[.…]+$/, "")}
                       </p>
                     )}
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between sm:justify-end gap-5 shrink-0">
+                <div className="flex items-center justify-between md:justify-end gap-6 shrink-0 pt-3 md:pt-0 border-t md:border-t-0 border-[var(--border-hairline)]">
                   {scan.status === "completed" && (
-                    <div className="flex items-center gap-4 font-mono-tabular text-xs">
-                      <div className="text-right">
-                        <p className="text-[10px] uppercase text-[var(--ink-muted)]">Matched</p>
-                        <p className="font-medium text-[var(--match-exact)]">{totalMatches}</p>
-                      </div>
-                      <div className="text-right">
-                        <p className="text-[10px] uppercase text-[var(--ink-muted)]">Near</p>
-                        <p className="font-medium text-[var(--match-near)]">
-                          {scan.near_miss_count}
+                    <div className="flex items-center gap-5">
+                      <div className="w-14 text-right">
+                        <p className="font-mono text-base font-medium text-[var(--ink-primary)] leading-tight">
+                          {scan.bottle_count}
+                        </p>
+                        <p className="text-xs text-[var(--ink-muted)]">
+                          {scan.bottle_count === 1 ? "Bottle" : "Bottles"}
                         </p>
                       </div>
-                      <div className="text-right">
-                        <p className="text-[10px] uppercase text-[var(--ink-muted)]">Bottles</p>
-                        <p className="font-medium text-[var(--ink-primary)]">{scan.bottle_count}</p>
+
+                      <div className="w-14 text-right">
+                        <p
+                          className={`font-mono text-base font-medium leading-tight ${
+                            totalMatches > 0
+                              ? "text-[var(--match-exact)]"
+                              : "text-[var(--ink-muted)]"
+                          }`}
+                        >
+                          {totalMatches}
+                        </p>
+                        <p className="text-xs text-[var(--ink-muted)]">
+                          {totalMatches === 1 ? "Match" : "Matches"}
+                        </p>
+                      </div>
+
+                      <div className="w-12 text-right">
+                        <p
+                          className={`font-mono text-base font-medium leading-tight ${
+                            scan.near_miss_count > 0
+                              ? "text-[var(--match-near)]"
+                              : "text-[var(--ink-muted)]"
+                          }`}
+                        >
+                          {scan.near_miss_count}
+                        </p>
+                        <p className="text-xs text-[var(--ink-muted)]">Near</p>
                       </div>
                     </div>
                   )}
 
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-2">
                     {scan.status === "failed" && (
                       <button
                         type="button"
@@ -128,33 +203,37 @@ export function ScanHistoryView({
                           e.stopPropagation();
                           onRetryScan(scan.id);
                         }}
-                        className="flex items-center gap-1 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--ink-primary)] hover:border-[var(--border-strong)] cursor-pointer"
+                        className="inline-flex h-9 items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3 text-xs font-medium text-[var(--ink-primary)] transition-colors duration-150 ease-unslop hover:border-[var(--border-strong)] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink-secondary)]"
                       >
-                        <RefreshCw className="h-3 w-3" />
+                        <RefreshCw strokeWidth={1.5} className="h-4 w-4 text-[var(--ink-secondary)]" />
                         <span>Retry</span>
                       </button>
                     )}
+
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
                         onOpenScan(scan.id);
                       }}
-                      className="flex h-8 w-8 items-center justify-center border border-[var(--border-hairline)] text-[var(--ink-secondary)] group-hover:border-[var(--border-strong)] group-hover:text-[var(--ink-primary)] cursor-pointer"
+                      className="flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--ink-secondary)] transition-colors duration-150 ease-unslop group-hover:border-[var(--border-strong)] group-hover:text-[var(--ink-primary)] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink-secondary)]"
+                      aria-label={`Inspect ${scan.original_filename}`}
                       title="Inspect scan"
                     >
-                      <ArrowUpRight className="h-3.5 w-3.5" />
+                      <ArrowUpRight strokeWidth={1.5} className="h-4 w-4" />
                     </button>
+
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
                         onDeleteScan(scan.id);
                       }}
-                      className="flex h-8 w-8 items-center justify-center border border-[var(--border-hairline)] text-[var(--ink-muted)] hover:border-[var(--danger)] hover:text-[var(--danger)] cursor-pointer"
+                      className="flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--ink-muted)] transition-colors duration-150 ease-unslop hover:border-[var(--danger-border)] hover:bg-[var(--danger-bg)] hover:text-[var(--danger)] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--danger)]"
+                      aria-label={`Delete ${scan.original_filename}`}
                       title="Delete scan"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
+                      <Trash2 strokeWidth={1.5} className="h-4 w-4" />
                     </button>
                   </div>
                 </div>

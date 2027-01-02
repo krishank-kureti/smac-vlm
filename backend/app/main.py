@@ -17,8 +17,10 @@ from app.config import Settings, get_settings
 from app.database import create_engine_and_sessionmaker, init_db
 from app.routers import scans, wishlists
 from app.schemas import HealthOut
+from app.services.bottle_enrichment import BottleEnrichmentService
 from app.services.scan_worker import ScanWorker
-from app.services.vlm_client import VLMClient
+from app.services.vlm_client import ClairicVLMClient, VLMClient
+from app.services.yolo_detector import BottleDetector
 
 
 def create_app(
@@ -27,6 +29,9 @@ def create_app(
     database_url: str | None = None,
     upload_dir: Path | None = None,
     vlm_client: VLMClient | None = None,
+    clairic_client: ClairicVLMClient | None = None,
+    bottle_detector: BottleDetector | None = None,
+    enrichment_service: BottleEnrichmentService | None = None,
     seed_default_wishlist: bool = True,
 ) -> FastAPI:
     cfg = settings or get_settings()
@@ -40,6 +45,9 @@ def create_app(
         settings=cfg,
         upload_dir=resolved_upload_dir,
         vlm_client=vlm_client,
+        clairic_client=clairic_client,
+        bottle_detector=bottle_detector,
+        enrichment_service=enrichment_service,
     )
 
     @asynccontextmanager
@@ -80,12 +88,27 @@ def create_app(
     async def health(request: Request) -> HealthOut:
         app_cfg: Settings = request.app.state.settings
         app_worker: ScanWorker = request.app.state.scan_worker
-        configured = app_cfg.is_gemini_configured or (app_worker._injected_vlm is not None)
+        provider = app_worker.active_provider
+        if provider == "clairic_yolo":
+            configured = app_cfg.is_clairic_configured or (app_worker._injected_clairic is not None)
+            clairic_m = (
+                app_worker._injected_clairic.model_name
+                if app_worker._injected_clairic is not None
+                else app_cfg.clairic_model
+            )
+            model = f"yolo11s + {clairic_m}"
+            refine_model = clairic_m
+        else:
+            configured = app_cfg.is_gemini_configured or (app_worker._injected_vlm is not None)
+            model = app_cfg.gemini_model
+            refine_model = app_cfg.effective_refine_model
         return HealthOut(
             status="ok",
+            provider=provider,
+            configured=configured,
             gemini_configured=configured,
-            model=app_cfg.gemini_model,
-            refine_model=app_cfg.effective_refine_model,
+            model=model,
+            refine_model=refine_model,
             active_jobs=app_worker.active_count,
         )
 

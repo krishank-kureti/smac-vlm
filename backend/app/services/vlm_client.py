@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+from dataclasses import dataclass, field
 import json
 import logging
+import re
 import time
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from google import genai
 from google.genai import types
+import httpx
 from pydantic import BaseModel, Field
 
+from app.services.image_ops import estimate_clairic_image_tokens
 from app.services.matcher import CandidatePair
 
 logger = logging.getLogger(__name__)
@@ -584,3 +589,459 @@ class GeminiVLMClient:
         )
         assert isinstance(parsed, MatchVerificationOutput)
         return parsed.decisions
+
+
+# --- Cloudflare Workers AI Clairic REST Client (Shape C: YOLO11s Crops + Clairic Name Reads) ---
+
+CLAIRIC_MAX_IMAGES_PER_REQUEST = 32
+CLAIRIC_MAX_SINGLE_IMAGE_BYTES = 4 * 1024 * 1024
+CLAIRIC_SAFE_BODY_BYTES = 12 * 1024 * 1024  # Safely under Cloudflare's 16 MiB request cap
+CLAIRIC_CONTEXT_WINDOW_TOKENS = 65_536
+CLAIRIC_MAX_IMAGE_TOKENS_BUDGET = 42_000
+
+
+@dataclass(slots=True)
+class BottleCropInput:
+    crop_index: int
+    jpeg_bytes: bytes
+    width: int
+    height: int
+
+
+@dataclass(slots=True)
+class ClairicCropNameRead:
+    crop_index: int
+    name: str | None
+    confidence: float
+    p_null: float | None = None
+    low_confidence: bool = False
+    used_guess: bool = False
+
+
+@dataclass(slots=True)
+class ClairicUsageStats:
+    passes: int = 0
+    input_tokens: int = 0
+    image_tokens: int = 0
+    clairic_latency_ms: int = 0
+    truncated: bool = False
+    raw_usage_chunks: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class ClairicCropAnalysis:
+    bottle_reads: dict[int, ClairicCropNameRead]
+    usage: ClairicUsageStats
+    model_used: str
+
+
+def _unwrap_clairic_scalar(raw: Any) -> Any:
+    """Extract `.value` from a Clairic answer node when wrapped as a dict."""
+    if isinstance(raw, dict) and ("value" in raw or "p_null" in raw or "guess" in raw):
+        return raw.get("value")
+    return raw
+
+
+def _coerce_clean_str(val: Any) -> str | None:
+    val = _unwrap_clairic_scalar(val)
+    if val is None:
+        return None
+    s = str(val).strip()
+    return s if s else None
+
+
+def _coerce_float(val: Any) -> float | None:
+    val = _unwrap_clairic_scalar(val)
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        m = re.search(r"-?\d+(?:\.\d+)?", val.strip())
+        if m:
+            try:
+                return float(m.group(0))
+            except ValueError:
+                return None
+    return None
+
+
+def _coerce_int(val: Any) -> int | None:
+    num = _coerce_float(val)
+    if num is None:
+        return None
+    return int(round(num))
+
+
+def _extract_usage_totals(usage: Any) -> tuple[int, int, int]:
+    """Extract (passes, total_input_tokens, image_tokens) across Cloudflare Clairic usage schemas."""
+    if not isinstance(usage, dict):
+        return (0, 0, 0)
+
+    passes = _coerce_int(usage.get("passes")) or 0
+    image_tokens = _coerce_int(usage.get("image_tokens")) or 0
+
+    if usage.get("total_input_tokens") is not None:
+        input_tokens = _coerce_int(usage.get("total_input_tokens")) or 0
+    elif usage.get("input_tokens") is not None:
+        input_tokens = _coerce_int(usage.get("input_tokens")) or 0
+    elif usage.get("prompt_tokens") is not None or usage.get("image_tokens") is not None:
+        prompt_t = _coerce_int(usage.get("prompt_tokens")) or 0
+        input_tokens = prompt_t + image_tokens
+    elif usage.get("total_tokens") is not None:
+        input_tokens = _coerce_int(usage.get("total_tokens")) or 0
+    else:
+        input_tokens = 0
+
+    return (passes, input_tokens, image_tokens)
+
+
+class ClairicVLMClient:
+    """
+    Cloudflare Workers AI Clairic REST client for Stage 2 batched bottle crop reading
+    (paired with local YOLO11s Stage 1 bottle detection) using Shape C:
+    - Sends resized, CLAHE-enhanced bottle crops as inline base64 JPEG objects.
+    - Respects Clairic API limits (<= 32 images, <= 4 MiB/image, <= 12 MiB base64 body margin,
+      and CLAIRIC_MAX_IMAGE_TOKENS_BUDGET).
+    - Emits exactly one fixed `text` field (`crop_{c}_name`) per crop per batch.
+    - Uses `answers.<field>.value` with calibrated `p_null` confidence and falls back to
+      `guess` ONLY as a low-confidence read when `value` is null.
+    """
+
+    def __init__(
+        self,
+        *,
+        account_id: str,
+        api_token: str,
+        model: str = "@cf/cloudflare/clairic",
+        timeout_seconds: int = 90,
+        crop_batch_size: int = 8,
+        max_concurrency: int = 6,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._account_id = account_id.strip()
+        self._api_token = api_token.strip()
+        self._model = model.strip() or "@cf/cloudflare/clairic"
+        self._timeout_seconds = max(15, timeout_seconds)
+        self._crop_batch_size = max(1, min(CLAIRIC_MAX_IMAGES_PER_REQUEST, crop_batch_size))
+        self._max_concurrency = max(1, min(8, max_concurrency))
+        self._transport = transport
+
+    @property
+    def model_name(self) -> str:
+        return self._model
+
+    @property
+    def endpoint_url(self) -> str:
+        return (
+            f"https://api.cloudflare.com/client/v4/accounts/"
+            f"{self._account_id}/ai/run/{self._model}"
+        )
+
+    def _pack_crop_batches(
+        self,
+        crops: list[BottleCropInput],
+    ) -> list[list[tuple[BottleCropInput, str, int]]]:
+        """
+        Group encoded bottle crops into API-safe batches respecting crop_batch_size (default 8),
+        <= 32 images, <= 4 MiB per image, <= 12 MiB base64 body margin, and
+        CLAIRIC_MAX_IMAGE_TOKENS_BUDGET.
+        """
+        max_per_batch = min(self._crop_batch_size, CLAIRIC_MAX_IMAGES_PER_REQUEST)
+        image_token_budget = CLAIRIC_MAX_IMAGE_TOKENS_BUDGET
+
+        batches: list[list[tuple[BottleCropInput, str, int]]] = []
+        current: list[tuple[BottleCropInput, str, int]] = []
+        cur_b64_bytes = 0
+        cur_img_tokens = 0
+
+        for crop in crops:
+            if len(crop.jpeg_bytes) > CLAIRIC_MAX_SINGLE_IMAGE_BYTES:
+                logger.warning(
+                    "Skipping crop_%d because encoded size (%d bytes) exceeds 4 MiB limit",
+                    crop.crop_index,
+                    len(crop.jpeg_bytes),
+                )
+                continue
+            b64 = base64.b64encode(crop.jpeg_bytes).decode("ascii")
+            img_tokens = estimate_clairic_image_tokens(crop.width, crop.height)
+
+            would_exceed = (
+                len(current) >= max_per_batch
+                or (current and cur_b64_bytes + len(b64) > CLAIRIC_SAFE_BODY_BYTES)
+                or (current and cur_img_tokens + img_tokens > image_token_budget)
+            )
+            if would_exceed:
+                batches.append(current)
+                current = []
+                cur_b64_bytes = 0
+                cur_img_tokens = 0
+
+            current.append((crop, b64, img_tokens))
+            cur_b64_bytes += len(b64)
+            cur_img_tokens += img_tokens
+
+        if current:
+            batches.append(current)
+        return batches
+
+    def _build_crop_state_text(
+        self,
+        batch: list[tuple[BottleCropInput, str, int]],
+    ) -> str:
+        lines = [
+            f"Batch of {len(batch)} cropped liquor/wine/spirits bottle photos from a retail or bar shelf.",
+            "Attached images in exact 1-based order (Image 1 is the first attached image):",
+        ]
+        for local_pos, (crop, _, _) in enumerate(batch, start=1):
+            lines.append(
+                f"- Image {local_pos} of {len(batch)}: crop_{crop.crop_index} (crop_index={crop.crop_index})"
+            )
+        return "\n".join(lines)
+
+    def _build_crop_fields_schema(
+        self,
+        batch: list[tuple[BottleCropInput, str, int]],
+    ) -> dict[str, Any]:
+        """Shape C: emit exactly one fixed `text` field (`crop_{c}_name`) per YOLO bottle crop."""
+        fields: dict[str, Any] = {}
+        for local_pos, (crop, _, _) in enumerate(batch, start=1):
+            c = crop.crop_index
+            fields[f"crop_{c}_name"] = {
+                "type": "text",
+                "instructions": (
+                    f"Inspect ONLY attached Image {local_pos} of {len(batch)} (crop_{c}). "
+                    "Read the exact bottle brand, expression, and age or vintage printed on the label "
+                    "(e.g., 'Glenmorangie The Accord 12 Year' or 'BenRiach 2005'). "
+                    "Return null if the label is completely unreadable."
+                ),
+            }
+        return fields
+
+    async def _post_clairic(
+        self,
+        payload: dict[str, Any],
+        batch_label: str,
+        *,
+        client: httpx.AsyncClient | None = None,
+    ) -> tuple[dict[str, Any], int]:
+        headers = {
+            "Authorization": f"Bearer {self._api_token}",
+            "Content-Type": "application/json",
+        }
+        t0 = time.perf_counter()
+        if client is not None:
+            resp = await client.post(self.endpoint_url, headers=headers, json=payload)
+        else:
+            client_kwargs: dict[str, Any] = {
+                "timeout": httpx.Timeout(self._timeout_seconds, connect=15.0),
+            }
+            if self._transport is not None:
+                client_kwargs["transport"] = self._transport
+            async with httpx.AsyncClient(**client_kwargs) as owned_client:
+                resp = await owned_client.post(self.endpoint_url, headers=headers, json=payload)
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+
+        try:
+            body = resp.json()
+        except Exception as exc:
+            raise RuntimeError(
+                f"Cloudflare Clairic returned non-JSON HTTP {resp.status_code}: {resp.text[:300]}"
+            ) from exc
+
+        if resp.status_code >= 400 or body.get("success") is not True:
+            errors = body.get("errors") or body.get("messages") or resp.text[:300]
+            raise RuntimeError(
+                f"Cloudflare Clairic API error (HTTP {resp.status_code}, {batch_label}): {errors}"
+            )
+
+        result = body.get("result")
+        if not isinstance(result, dict):
+            raise RuntimeError(
+                f"Cloudflare Clairic response missing `result` object ({batch_label})."
+            )
+
+        usage = result.get("usage")
+        truncated = bool(result.get("truncated", False))
+        passes, in_tokens, img_tokens = _extract_usage_totals(usage)
+        logger.info(
+            "Clairic %s succeeded via %s in %dms (passes=%d, input_tokens=%d, image_tokens=%d, truncated=%s, raw_usage=%s)",
+            batch_label,
+            self._model,
+            elapsed_ms,
+            passes,
+            in_tokens,
+            img_tokens,
+            truncated,
+            usage,
+        )
+        if truncated:
+            logger.warning(
+                "Clairic %s reported truncated=true (passes=%d, input_tokens=%d, image_tokens=%d) — "
+                "response hit pass or context limit.",
+                batch_label,
+                passes,
+                in_tokens,
+                img_tokens,
+            )
+        return result, elapsed_ms
+
+    def _parse_crop_name_reads(
+        self,
+        answers: dict[str, Any],
+        batch_crop_indices: list[int],
+    ) -> dict[int, ClairicCropNameRead]:
+        reads: dict[int, ClairicCropNameRead] = {}
+
+        for c_idx in batch_crop_indices:
+            node = answers.get(f"crop_{c_idx}_name")
+            if isinstance(node, dict):
+                val_str = _coerce_clean_str(node.get("value"))
+                guess_str = _coerce_clean_str(node.get("guess"))
+                p_null = _coerce_float(node.get("p_null"))
+                raw_conf = _coerce_float(node.get("confidence"))
+            elif isinstance(node, str):
+                val_str = _coerce_clean_str(node)
+                guess_str = None
+                p_null = None
+                raw_conf = None
+            else:
+                val_str = None
+                guess_str = None
+                p_null = None
+                raw_conf = None
+
+            clamped_p_null = (
+                round(max(0.0, min(1.0, p_null)), 4) if p_null is not None else None
+            )
+
+            if val_str is not None:
+                if p_null is not None:
+                    conf = max(0.05, min(0.99, 1.0 - p_null))
+                else:
+                    conf = max(
+                        0.1,
+                        min(0.99, raw_conf if raw_conf is not None and raw_conf > 0 else 0.8),
+                    )
+                low_conf = bool(p_null is not None and p_null >= 0.45)
+                reads[c_idx] = ClairicCropNameRead(
+                    crop_index=c_idx,
+                    name=val_str,
+                    confidence=round(conf, 3),
+                    p_null=clamped_p_null,
+                    low_confidence=low_conf,
+                    used_guess=False,
+                )
+            elif guess_str is not None:
+                base_conf = (1.0 - p_null) if p_null is not None else (raw_conf or 0.3)
+                conf = max(0.08, min(0.45, base_conf))
+                reads[c_idx] = ClairicCropNameRead(
+                    crop_index=c_idx,
+                    name=guess_str,
+                    confidence=round(conf, 3),
+                    p_null=clamped_p_null,
+                    low_confidence=True,
+                    used_guess=True,
+                )
+            else:
+                reads[c_idx] = ClairicCropNameRead(
+                    crop_index=c_idx,
+                    name=None,
+                    confidence=0.0,
+                    p_null=clamped_p_null if clamped_p_null is not None else 1.0,
+                    low_confidence=True,
+                    used_guess=False,
+                )
+
+        return reads
+
+    async def analyze_bottle_crops(
+        self,
+        *,
+        crops: list[BottleCropInput],
+    ) -> ClairicCropAnalysis:
+        """
+        Send YOLO-cropped, CLAHE-enhanced bottle images in parallel batches to Cloudflare Clairic
+        using Shape C (one `crop_{c}_name` text field per crop) and return parsed bottle name reads.
+        """
+        if not crops:
+            return ClairicCropAnalysis(
+                bottle_reads={},
+                usage=ClairicUsageStats(),
+                model_used=self._model,
+            )
+
+        batches = self._pack_crop_batches(crops)
+        if not batches:
+            return ClairicCropAnalysis(
+                bottle_reads={},
+                usage=ClairicUsageStats(),
+                model_used=self._model,
+            )
+
+        all_reads: dict[int, ClairicCropNameRead] = {}
+        usage_stats = ClairicUsageStats()
+        effective_model = self._model
+
+        sem = asyncio.Semaphore(self._max_concurrency)
+        client_kwargs: dict[str, Any] = {
+            "timeout": httpx.Timeout(self._timeout_seconds, connect=15.0),
+        }
+        if self._transport is not None:
+            client_kwargs["transport"] = self._transport
+
+        wall_t0 = time.perf_counter()
+        async with httpx.AsyncClient(**client_kwargs) as http_client:
+            async def _run_batch(
+                b_idx: int,
+                batch: list[tuple[BottleCropInput, str, int]],
+            ) -> tuple[list[int], dict[str, Any]]:
+                batch_crop_indices = [crop.crop_index for crop, _, _ in batch]
+                inline_images = [
+                    {"content_type": "image/jpeg", "base64": b64} for _, b64, _ in batch
+                ]
+                state_text = self._build_crop_state_text(batch)
+                fields = self._build_crop_fields_schema(batch)
+                payload = {
+                    "state": state_text,
+                    "images": inline_images,
+                    "fields": fields,
+                }
+                async with sem:
+                    result, _elapsed_ms = await self._post_clairic(
+                        payload,
+                        batch_label=f"batch {b_idx + 1}/{len(batches)} ({len(batch)} crops)",
+                        client=http_client,
+                    )
+                return batch_crop_indices, result
+
+            batch_outcomes = await asyncio.gather(
+                *(_run_batch(b_idx, batch) for b_idx, batch in enumerate(batches))
+            )
+
+        usage_stats.clairic_latency_ms = int((time.perf_counter() - wall_t0) * 1000)
+
+        for batch_crop_indices, result in batch_outcomes:
+            if isinstance(result.get("model"), str) and result["model"].strip():
+                effective_model = result["model"].strip()
+
+            answers = result.get("answers")
+            if not isinstance(answers, dict):
+                answers = {}
+
+            all_reads.update(self._parse_crop_name_reads(answers, batch_crop_indices))
+
+            passes, in_tokens, img_tokens = _extract_usage_totals(result.get("usage"))
+            usage_stats.passes += passes
+            usage_stats.input_tokens += in_tokens
+            usage_stats.image_tokens += img_tokens
+            if bool(result.get("truncated", False)):
+                usage_stats.truncated = True
+            if isinstance(result.get("usage"), dict):
+                usage_stats.raw_usage_chunks.append(result["usage"])
+
+        return ClairicCropAnalysis(
+            bottle_reads=all_reads,
+            usage=usage_stats,
+            model_used=effective_model,
+        )

@@ -1,7 +1,7 @@
-import { Clock, ListChecks, Moon, ScanLine, Sun } from "lucide-react";
+import { Clock, ListChecks, Moon, Plus, ScanLine, Sun } from "lucide-react";
 import type { ReactNode } from "react";
 import type { Theme } from "../hooks/useTheme";
-import type { HealthResponse, ScanSummary } from "../types/api";
+import type { ScanSummary } from "../types/api";
 
 export type NavTab = "scan" | "wishlists" | "history";
 
@@ -10,10 +10,11 @@ interface LayoutProps {
   onSelectTab: (tab: NavTab) => void;
   theme: Theme;
   onToggleTheme: () => void;
-  health: HealthResponse | null;
   wantedTotal: number;
   scanCount: number;
   activeScans: ScanSummary[];
+  showNewScanButton?: boolean;
+  onNewScan?: () => void;
   onJumpToActiveScan: (scanId: string) => void;
   children: ReactNode;
 }
@@ -23,10 +24,11 @@ export function Layout({
   onSelectTab,
   theme,
   onToggleTheme,
-  health,
   wantedTotal,
   scanCount,
   activeScans,
+  showNewScanButton = false,
+  onNewScan,
   onJumpToActiveScan,
   children,
 }: LayoutProps) {
@@ -38,29 +40,49 @@ export function Layout({
     { id: "history", label: "History", count: scanCount, icon: Clock },
   ];
 
+  const handleBrandClick = () => {
+    if (onNewScan) {
+      onNewScan();
+    } else {
+      onSelectTab("scan");
+    }
+  };
+
   return (
-    <div className="min-h-screen flex flex-col bg-[var(--bg-canvas)] text-[var(--ink-primary)]">
-      <header className="sticky top-0 z-30 h-14 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 backdrop-blur-sm">
-        <div className="mx-auto flex h-full max-w-[1440px] items-center justify-between px-4 sm:px-6">
-          {/* Brand mark */}
+    <div className="min-h-dvh flex flex-col bg-[var(--bg-canvas)] text-[var(--ink-primary)]">
+      <header className="sticky top-0 z-30 h-14 shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-deep)]">
+        <div className="flex h-full w-full items-center justify-between gap-4 px-4 sm:px-6">
+          {/* Left: Flat rangefinder mark + SMAC wordmark */}
           <button
             type="button"
-            onClick={() => onSelectTab("scan")}
-            className="flex items-center gap-2.5 text-left focus:outline-none group"
+            onClick={handleBrandClick}
+            className="flex h-8 items-center gap-2 rounded-lg px-2 -ml-2 text-left text-[var(--ink-primary)] transition-colors duration-150 ease-unslop hover:bg-[var(--bg-elevated)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink-secondary)] cursor-pointer"
+            title="Start a new shelf scan"
           >
-            <span className="flex h-7 w-7 items-center justify-center border border-[var(--border-strong)] bg-[var(--accent-ink)] text-[var(--accent-ink-fg)]">
-              <span className="h-2.5 w-2.5 border border-current" />
-            </span>
-            <span className="flex items-baseline gap-2">
-              <span className="text-sm font-semibold tracking-[0.14em]">SMAC</span>
-              <span className="hidden sm:inline font-mono-tabular text-[11px] uppercase tracking-[0.1em] text-[var(--ink-muted)]">
-                Bottle Vision
-              </span>
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 16 16"
+              fill="none"
+              className="h-4 w-4 shrink-0 text-[var(--ink-primary)]"
+            >
+              <path
+                d="M2 5.5V2h3.5M10.5 2H14v3.5M14 10.5V14h-3.5M5.5 14H2v-3.5"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="square"
+              />
+              <circle cx="8" cy="8" r="1.5" fill="var(--accent-brass)" />
+            </svg>
+            <span className="text-base font-semibold tracking-[-0.01em] leading-none">
+              SMAC
             </span>
           </button>
 
-          {/* Architectural hairline tabs */}
-          <nav className="flex h-full items-stretch gap-1 sm:gap-2" aria-label="Primary">
+          {/* Center: Quiet segmented control navigation */}
+          <nav
+            className="flex items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 gap-0.5"
+            aria-label="Primary"
+          >
             {navItems.map((item) => {
               const Icon = item.icon;
               const isActive = activeTab === item.id;
@@ -69,94 +91,80 @@ export function Layout({
                   key={item.id}
                   type="button"
                   onClick={() => onSelectTab(item.id)}
-                  className={`relative flex items-center gap-2 px-3 sm:px-4 text-xs sm:text-[13px] font-medium transition-colors ${
+                  aria-current={isActive ? "page" : undefined}
+                  className={`flex h-8 items-center gap-2 rounded-[6px] px-3 text-sm transition-colors duration-150 ease-unslop cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink-secondary)] ${
                     isActive
-                      ? "text-[var(--ink-primary)]"
-                      : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                      ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--highlight-top)]"
+                      : "font-normal text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
                   }`}
                 >
-                  <Icon className="h-3.5 w-3.5 stroke-[1.75]" />
+                  <Icon
+                    strokeWidth={1.5}
+                    className={`h-4 w-4 shrink-0 ${
+                      isActive ? "text-[var(--ink-secondary)]" : "text-[var(--ink-muted)]"
+                    }`}
+                  />
                   <span>{item.label}</span>
                   {typeof item.count === "number" && item.count > 0 && (
-                    <span className="font-mono-tabular text-[11px] text-[var(--ink-muted)]">
+                    <span className="font-mono text-xs leading-none text-[var(--ink-muted)]">
                       {item.count}
                     </span>
-                  )}
-                  {isActive && (
-                    <span className="absolute inset-x-0 bottom-0 h-[2px] bg-[var(--ink-primary)]" />
                   )}
                 </button>
               );
             })}
           </nav>
 
-          {/* Right status controls */}
-          <div className="flex items-center gap-2.5">
+          {/* Right: Live scan indicator, New scan action, theme toggle */}
+          <div className="flex items-center gap-2">
             {primaryActive && (
               <button
                 type="button"
                 onClick={() => onJumpToActiveScan(primaryActive.id)}
-                className="relative overflow-hidden flex items-center gap-2 border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1 text-xs hover:border-[var(--border-strong)] transition-colors"
+                className="flex h-8 items-center gap-2 rounded-lg border border-[var(--accent-brass-border)] bg-[var(--accent-brass-soft)] px-3 text-xs font-medium text-[var(--ink-primary)] transition-colors duration-150 ease-unslop hover:bg-[var(--bg-elevated)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink-secondary)] cursor-pointer"
                 title={primaryActive.progress_message}
               >
-                <span className="h-1.5 w-1.5 rounded-full bg-[var(--match-likely)] animate-pulse" />
-                <span className="hidden md:inline text-[var(--ink-secondary)]">
-                  {activeScans.length > 1
-                    ? `${activeScans.length} scanning`
-                    : primaryActive.status === "refining"
-                      ? "Reading curved labels"
-                      : primaryActive.status === "matching"
-                        ? "Matching"
-                        : "Scanning"}
+                <span className="h-2 w-2 rounded-full bg-[var(--accent-brass)] animate-cellar-breathe" />
+                <span className="hidden sm:inline">
+                  {activeScans.length > 1 ? `${activeScans.length} scanning` : "Scanning"}
                 </span>
-                <span className="font-mono-tabular text-[11px] text-[var(--ink-primary)]">
+                <span className="font-mono text-xs text-[var(--accent-brass)]">
                   {primaryActive.progress_pct}%
-                </span>
-                <span className="absolute inset-x-0 bottom-0 h-[1.5px] bg-[var(--border-hairline)]">
-                  <span
-                    className="block h-full bg-[var(--ink-primary)] transition-all duration-300"
-                    style={{ width: `${Math.max(8, primaryActive.progress_pct)}%` }}
-                  />
                 </span>
               </button>
             )}
 
-            {health && (
-              <div
-                className="hidden lg:flex items-center gap-1.5 border border-[var(--border-hairline)] px-2.5 py-1 text-[11px] font-mono-tabular text-[var(--ink-secondary)]"
-                title={
-                  health.gemini_configured
-                    ? `Gemini API connected (${health.model})`
-                    : "GEMINI_API_KEY not set in backend/.env"
-                }
+            {showNewScanButton && onNewScan && (
+              <button
+                type="button"
+                onClick={onNewScan}
+                aria-label="New scan"
+                title="New scan"
+                className="flex h-8 items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--ink-primary)] transition-[background-color,border-color,color,transform] duration-150 ease-unslop hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink-secondary)] cursor-pointer"
               >
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    health.gemini_configured ? "bg-[var(--match-exact)]" : "bg-[var(--match-likely)]"
-                  }`}
-                />
-                <span>{health.gemini_configured ? health.model : "API key needed"}</span>
-              </div>
+                <Plus strokeWidth={1.5} className="h-4 w-4 shrink-0 text-[var(--ink-secondary)]" />
+                <span className="hidden sm:inline">New scan</span>
+              </button>
             )}
 
             <button
               type="button"
               onClick={onToggleTheme}
-              className="flex h-8 w-8 items-center justify-center border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)] transition-colors"
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] transition-colors duration-150 ease-unslop hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] hover:text-[var(--ink-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink-secondary)] cursor-pointer"
               aria-label={`Switch to ${theme === "light" ? "dark" : "light"} theme`}
               title={`Switch to ${theme === "light" ? "dark" : "light"} theme`}
             >
               {theme === "light" ? (
-                <Moon className="h-3.5 w-3.5 stroke-[1.75]" />
+                <Moon strokeWidth={1.5} className="h-4 w-4" />
               ) : (
-                <Sun className="h-3.5 w-3.5 stroke-[1.75]" />
+                <Sun strokeWidth={1.5} className="h-4 w-4" />
               )}
             </button>
           </div>
         </div>
       </header>
 
-      <main className="flex-1">{children}</main>
+      <main className="flex-1 flex flex-col min-h-0">{children}</main>
     </div>
   );
 }

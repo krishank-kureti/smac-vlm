@@ -13,13 +13,14 @@ backend/.venv/
 .pytest_cache/
 .ruff_cache/
 
-# SQLite databases & local uploads
+# SQLite databases, local uploads & auto-downloaded model weights
 backend/data/
 *.db
 *.db-shm
 *.db-wal
 *.sqlite
 *.sqlite3
+*.pt
 
 # Node / Vite
 frontend/node_modules/

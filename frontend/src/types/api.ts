@@ -1,6 +1,7 @@
 export type Priority = "low" | "medium" | "high";
 export type ItemStatus = "wanted" | "found" | "archived";
 export type MatchType = "exact" | "likely" | "near_miss";
+export type VLMProvider = "gemini" | "clairic_yolo";
 export type ScanStatus =
   | "queued"
   | "preprocessing"
@@ -12,6 +13,8 @@ export type ScanStatus =
 
 export interface HealthResponse {
   status: "ok";
+  provider: VLMProvider;
+  configured: boolean;
   gemini_configured: boolean;
   model: string;
   refine_model: string;
@@ -51,6 +54,9 @@ export interface BulkAddResult {
   skipped_duplicates: string[];
 }
 
+export type BottleEnrichmentStatus = "none" | "pending" | "enriched" | "not_found" | string;
+export type ScanEnrichmentStatus = "none" | "enriching" | "completed" | "partial" | string;
+
 export interface DetectedBottle {
   id: string;
   scan_id: string;
@@ -58,12 +64,27 @@ export interface DetectedBottle {
   brand: string | null;
   expression: string | null;
   age_or_vintage: string | null;
+  abv: number | null;
+  crop_index: number | null;
+  tile_index: number | null;
   category: string | null;
   raw_visible_text: string | null;
   visual_cues: string | null;
   confidence: number;
+  low_confidence: boolean;
+  p_null: number | null;
   curved_or_occluded: boolean;
   refined_via_crop: boolean;
+  enrichment_status: BottleEnrichmentStatus;
+  distillery: string | null;
+  region: string | null;
+  country: string | null;
+  cask_type: string | null;
+  tasting_notes: string | null;
+  avg_price_usd: number | null;
+  price_range: string | null;
+  enrichment_source: string | null;
+  enrichment_url: string | null;
   box_2d: [number, number, number, number]; // [ymin, xmin, ymax, xmax] 0..1000
   crop_url: string | null;
 }
@@ -82,6 +103,9 @@ export interface ScanMatch {
   wishlist_item_notes: string | null;
   match_type: MatchType;
   confidence: number;
+  p_null: number | null;
+  spotted_age: number | null;
+  tile_index: number | null;
   fuzzy_score: number;
   reason: string;
   variant_diff: string | null;
@@ -102,11 +126,21 @@ export interface ScanSummary {
   progress_message: string;
   tile_count: number;
   bottle_count: number;
+  raw_bottle_count: number;
   exact_match_count: number;
   likely_match_count: number;
   near_miss_count: number;
+  enrichment_status: ScanEnrichmentStatus;
+  enriched_count: number;
+  provider: string | null;
   model_used: string | null;
   processing_ms: number | null;
+  yolo_latency_ms: number | null;
+  clairic_latency_ms: number | null;
+  vlm_passes: number | null;
+  vlm_input_tokens: number | null;
+  vlm_image_tokens: number | null;
+  vlm_truncated: boolean;
   error_message: string | null;
   created_at: string;
   completed_at: string | null;
@@ -114,6 +148,7 @@ export interface ScanSummary {
 
 export interface ScanDetail extends ScanSummary {
   detected_bottles: DetectedBottle[];
+  wishlist_items: WishlistItem[];
   matches: ScanMatch[];
 }
 
@@ -127,6 +162,9 @@ export interface ScanProgressEvent {
   exact_match_count: number;
   likely_match_count: number;
   near_miss_count: number;
+  enrichment_status?: ScanEnrichmentStatus;
+  enriched_count?: number;
+  preview_boxes?: [number, number, number, number][];
   error_message: string | null;
 }
 

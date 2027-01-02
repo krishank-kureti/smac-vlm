@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from pathlib import Path
 
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -15,6 +15,49 @@ from sqlalchemy.orm import DeclarativeBase
 
 class Base(DeclarativeBase):
     pass
+
+
+# Idempotent SQLite column additions for seamless upgrades of existing smac.db files
+_SCHEMA_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
+    ("scans", "raw_bottle_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("scans", "enrichment_status", "VARCHAR(24) NOT NULL DEFAULT 'none'"),
+    ("scans", "enriched_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("scans", "provider", "VARCHAR(24)"),
+    ("scans", "yolo_latency_ms", "INTEGER"),
+    ("scans", "clairic_latency_ms", "INTEGER"),
+    ("scans", "vlm_passes", "INTEGER"),
+    ("scans", "vlm_input_tokens", "INTEGER"),
+    ("scans", "vlm_image_tokens", "INTEGER"),
+    ("scans", "vlm_truncated", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("detected_bottles", "abv", "FLOAT"),
+    ("detected_bottles", "crop_index", "INTEGER"),
+    ("detected_bottles", "tile_index", "INTEGER"),
+    ("detected_bottles", "low_confidence", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("detected_bottles", "p_null", "FLOAT"),
+    ("detected_bottles", "enrichment_status", "VARCHAR(24) NOT NULL DEFAULT 'none'"),
+    ("detected_bottles", "distillery", "VARCHAR(160)"),
+    ("detected_bottles", "region", "VARCHAR(120)"),
+    ("detected_bottles", "country", "VARCHAR(80)"),
+    ("detected_bottles", "cask_type", "VARCHAR(240)"),
+    ("detected_bottles", "tasting_notes", "TEXT"),
+    ("detected_bottles", "avg_price_usd", "FLOAT"),
+    ("detected_bottles", "price_range", "VARCHAR(120)"),
+    ("detected_bottles", "enrichment_source", "VARCHAR(60)"),
+    ("detected_bottles", "enrichment_url", "VARCHAR(500)"),
+    ("scan_matches", "p_null", "FLOAT"),
+    ("scan_matches", "spotted_age", "FLOAT"),
+    ("scan_matches", "tile_index", "INTEGER"),
+)
+
+
+def _apply_sqlite_migrations(sync_conn) -> None:
+    for table_name, col_name, col_type in _SCHEMA_MIGRATIONS:
+        rows = sync_conn.execute(text(f"PRAGMA table_info({table_name})")).fetchall()
+        existing_cols = {row[1] for row in rows}
+        if existing_cols and col_name not in existing_cols:
+            sync_conn.execute(
+                text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}")
+            )
 
 
 def create_engine_and_sessionmaker(
@@ -57,6 +100,7 @@ async def init_db(
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_apply_sqlite_migrations)
 
     if seed_default_wishlist:
         async with session_factory() as session:

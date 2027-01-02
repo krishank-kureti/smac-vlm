@@ -84,12 +84,23 @@ class Scan(Base):
 
     tile_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     bottle_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    raw_bottle_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     exact_match_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     likely_match_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     near_miss_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
+    enrichment_status: Mapped[str] = mapped_column(String(24), nullable=False, default="none")
+    enriched_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+    provider: Mapped[str | None] = mapped_column(String(24), nullable=True)
     model_used: Mapped[str | None] = mapped_column(String(80), nullable=True)
     processing_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    yolo_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    clairic_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    vlm_passes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    vlm_input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    vlm_image_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    vlm_truncated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -119,12 +130,29 @@ class DetectedBottle(Base):
     brand: Mapped[str | None] = mapped_column(String(140), nullable=True)
     expression: Mapped[str | None] = mapped_column(String(160), nullable=True)
     age_or_vintage: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    abv: Mapped[float | None] = mapped_column(Float, nullable=True)
+    crop_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    tile_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     category: Mapped[str | None] = mapped_column(String(60), nullable=True)
     raw_visible_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     visual_cues: Mapped[str | None] = mapped_column(Text, nullable=True)
     confidence: Mapped[float] = mapped_column(Float, nullable=False, default=0.5)
+    low_confidence: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    p_null: Mapped[float | None] = mapped_column(Float, nullable=True)
     curved_or_occluded: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     refined_via_crop: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+    # Background enrichment fields (SQLite catalog cache -> free whisky APIs -> Gemini fallback)
+    enrichment_status: Mapped[str] = mapped_column(String(24), nullable=False, default="none")
+    distillery: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    region: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    country: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    cask_type: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    tasting_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    avg_price_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    price_range: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    enrichment_source: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    enrichment_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
     box_ymin: Mapped[int] = mapped_column(Integer, nullable=False)
     box_xmin: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -162,6 +190,9 @@ class ScanMatch(Base):
     )
     match_type: Mapped[str] = mapped_column(String(20), nullable=False)  # exact | likely | near_miss
     confidence: Mapped[float] = mapped_column(Float, nullable=False)
+    p_null: Mapped[float | None] = mapped_column(Float, nullable=True)
+    spotted_age: Mapped[float | None] = mapped_column(Float, nullable=True)
+    tile_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     fuzzy_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     variant_diff: Mapped[str | None] = mapped_column(String(200), nullable=True)
@@ -170,3 +201,30 @@ class ScanMatch(Base):
     scan: Mapped[Scan] = relationship(back_populates="matches")
     detected_bottle: Mapped[DetectedBottle] = relationship(back_populates="matches")
     wishlist_item: Mapped[WishlistItem] = relationship(back_populates="matches")
+
+
+class BottleCatalog(Base):
+    """Persistent SQLite cache of enriched whisky/spirits bottle metadata."""
+
+    __tablename__ = "bottle_catalog"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    normalized_key: Mapped[str] = mapped_column(String(255), nullable=False, unique=True, index=True)
+    canonical_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    distillery: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    category: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    region: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    country: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    age_years: Mapped[float | None] = mapped_column(Float, nullable=True)
+    abv: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cask_type: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    tasting_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    avg_price_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    price_range: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    peated: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    source: Mapped[str] = mapped_column(String(60), nullable=False, default="unknown")
+    source_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )

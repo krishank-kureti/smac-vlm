@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 
 export type Theme = "light" | "dark";
 
-const STORAGE_KEY = "smac-theme";
+const STORAGE_KEY = "smac-theme-v2";
 
 export function useTheme(): { theme: Theme; toggleTheme: () => void } {
   const [theme, setTheme] = useState<Theme>(() => {
@@ -12,7 +12,7 @@ export function useTheme(): { theme: Theme; toggleTheme: () => void } {
     } catch {
       // ignore storage errors
     }
-    return "light"; // Light-first architectural minimalism
+    return "dark"; // Private Cellar dark-first default
   });
 
   useEffect(() => {
@@ -29,6 +29,6 @@ export function useTheme(): { theme: Theme; toggleTheme: () => void } {
     }
   }, [theme]);
 
-  const toggleTheme = () => setTheme((prev) => (prev === "light" ? "dark" : "light"));
+  const toggleTheme = () => setTheme((prev) => (prev === "dark" ? "light" : "dark"));
   return { theme, toggleTheme };
 }
